@@ -68,7 +68,6 @@ import type {
 } from './types.js';
 import {
 	indexedDbStore,
-	leavesInOrder,
 	lookupPrincipal,
 	orderIdBytes,
 	orderIdFrom,
@@ -309,6 +308,12 @@ export class PrivateEngine {
 		return this.keys !== null;
 	}
 
+	/// The first note position the device's copy of the note log holds for proofs: 0 when it holds the
+	/// whole log (or before the first sync), else the pool's tree checkpoint it starts at.
+	get logStart(): number {
+		return this.log?.origin ?? 0;
+	}
+
 	private get open_(): { actors: Actors; account: ShieldedAccount; wasm: ProverModule } {
 		if (this.actors === null || this.account === null || this.wasm === null) {
 			throw new Error('The private balance is not open yet.');
@@ -404,7 +409,18 @@ export class PrivateEngine {
 		});
 		this.actors = actors;
 		this.account = await vetkeyShieldedAccountFor(this.wasm, actors);
-		this.log = createLogMirror({ account: this.account, store: this.store });
+		const prover = this.wasm;
+		this.log = createLogMirror({
+			account: this.account,
+			store: this.store,
+			// how a pool checkpoint is checked before the copy starts at it: the root it gives with the
+			// leaves after it must be the one the chain records
+			rootFrom: ({ start, leaves }) =>
+				prover.tree_root_from(
+					JSON.stringify({ filled: start.filled, next_index: start.next_index }),
+					JSON.stringify(leaves)
+				)
+		});
 		actors.log = this.log;
 		const entry = await lookupPrincipal(actors.principal.toText());
 		this.snapshot.registered =
@@ -494,6 +510,9 @@ export class PrivateEngine {
 		]);
 		this.notes = scan.notes;
 		this.receivedNotes = scan.received;
+		// The copy of the log starts at the account's birthday, where the note scan reads from: every
+		// note the account owns is at or after it, and so is every spend of one.
+		await this.mirror.cover(scan.birthday);
 		const spent = await this.spentSet();
 		// made once, even when two syncs start together
 		this.scanPoolReady ??= (async (): Promise<ScanPool> => {
@@ -537,16 +556,21 @@ export class PrivateEngine {
 					log: this.mirror
 				})
 		});
+		// A payment below the copy's start (sent before the account's birthday) needs every block from
+		// it on, for its spent flag and its proof. The copy is lowered to the first page, not to the
+		// payment's page: the scan read every envelope, and a read from that page would point at it.
+		const nullifierOf = (c: FoundClaim): string => wasm.note_nullifier_hex(c.nk, c.note.rho);
+		if ([...claims.claims, ...this.claimsFound].some((c) => c.position < this.mirror.origin)) {
+			await this.mirror.cover(0);
+			claims.claims = claims.claims.map((c) => ({ ...c, spent: spent.has(nullifierOf(c)) }));
+		}
 		this.claimsKnown = true;
 		this.claimsCursor = claims.cursor;
 		// merged, not replaced: a payment findPayment added while this scan ran stays known
 		const byNote = new Map(claims.claims.map((c) => [c.note.cm, c]));
 		for (const c of this.claimsFound) {
 			if (!byNote.has(c.note.cm)) {
-				byNote.set(c.note.cm, {
-					...c,
-					spent: spent.has(wasm.note_nullifier_hex(c.nk, c.note.rho))
-				});
+				byNote.set(c.note.cm, { ...c, spent: spent.has(nullifierOf(c)) });
 			}
 		}
 		this.claimsFound = [...byNote.values()];
@@ -1094,8 +1118,8 @@ export class PrivateEngine {
 					// a transfer appends its two outputs in one message: the payment note is output 1, and the
 					// ledger's reply counts both; the position is checked against the log, not assumed
 					const position = Number(res.note_count) - 2;
-					const leaves = await leavesInOrder(actors);
-					if (leaves[position] !== tx.cm_out1_hex) {
+					await this.mirror.sync();
+					if (this.mirror.leafAt(position) !== tx.cm_out1_hex) {
 						throw new Error(
 							"The payment went through, but the ledger's log does not show it where expected. Sync and look for it in your history."
 						);

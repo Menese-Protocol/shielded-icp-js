@@ -71,6 +71,13 @@ export function spike_transfer_prove(): string;
  */
 export function tree_root(leaves_json: string): string;
 
+/**
+ * Root of the note tree from a checkpoint (`start_json`: the pool's `note_tree_checkpoint`, or
+ * `null` for the empty tree) and the leaves after it, in order. A client compares it with the
+ * latest block's `note_root_after` before it trusts the checkpoint.
+ */
+export function tree_root_from(start_json: string, leaves_json: string): string;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -88,6 +95,7 @@ export interface InitOutput {
     readonly shielded_address: (a: number, b: number) => [number, number, number, number];
     readonly spike_transfer_prove: () => [number, number];
     readonly tree_root: (a: number, b: number) => [number, number, number, number];
+    readonly tree_root_from: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

@@ -416,7 +416,8 @@ type BlockAt = (position: number) => Promise<LogRecord | undefined>;
 
 /// Blocks from the device's copy of the log (log-mirror.ts), brought to the tip first; a block it
 /// cannot give, or every block when there is no copy, comes from one bulk read of the whole log.
-const blockSource = async ({ log }: { log?: LogMirror | null }): Promise<BlockAt> => {
+/// Exported for its tests.
+export const blockSource = async ({ log }: { log?: LogMirror | null }): Promise<BlockAt> => {
 	let whole: Promise<Map<number, LogRecord>> | null = null;
 	const fromNetwork: BlockAt = async (position) => {
 		whole ??= anonymousLedger().then(notesByPosition);
@@ -426,9 +427,17 @@ const blockSource = async ({ log }: { log?: LogMirror | null }): Promise<BlockAt
 		return fromNetwork;
 	}
 	await log.sync();
-	return async (position) =>
-		(position < log.cursor ? await log.blockAt(position).catch(() => undefined) : undefined) ??
-		(await fromNetwork(position));
+	return async (position) => {
+		// below the copy's start, the copy is lowered to the first page: a read from the block's own
+		// page would point at it
+		if (position < log.origin) {
+			await log.cover(0);
+		}
+		return (
+			(position < log.cursor ? await log.blockAt(position).catch(() => undefined) : undefined) ??
+			(await fromNetwork(position))
+		);
+	};
 };
 
 /// A claimable note found for this account (or rebuilt from the sender's own memo).
@@ -593,9 +602,17 @@ export const claimsByReference = async (
 	if (opened.length === 0) {
 		return { error: 'reference-not-found' };
 	}
-	// With the device's copy of the log (log-mirror.ts) brought to the tip without reading it from the
-	// first page, the blocks and the spent set come from it.
+	// The note log is needed from the page holding the earliest note of every envelope on the pages just
+	// read, to the tip. That range holds every note those envelopes could open, so whoever answers
+	// learns nothing the envelope pages did not already show; and it holds every later block, so it
+	// holds any spend of the payment's notes (a note is spent only after it is written). Its cost
+	// follows the payment's age, not the ledger's size.
+	const from = referenceLogFrom([...records.values()].map((r) => Number(r.note_position)));
+	// With the device's copy of the log (log-mirror.ts) brought to the tip without reading it from its
+	// start, the blocks and the spent set come from it, the copy lowered to that page when it starts
+	// later.
 	if (log !== null && (await log.catchUp())) {
+		await log.cover(from);
 		return {
 			claims: await rebuild(
 				() => blockSource({ log }),
@@ -605,12 +622,7 @@ export const claimsByReference = async (
 			)
 		};
 	}
-	// Otherwise the note log is read once, anonymously, from the page holding the earliest note of every
-	// envelope on the pages just read, to the tip. That range holds every note those envelopes could
-	// open, so whoever answers learns nothing the envelope pages did not already show; and it holds
-	// every later block, so it holds any spend of the payment's notes (a note is spent only after it
-	// is written). Its cost follows the payment's age, not the ledger's size.
-	const from = referenceLogFrom([...records.values()].map((r) => Number(r.note_position)));
+	// Otherwise that range is read once, anonymously.
 	const to = Number((await anon.status()).log_length);
 	const range = await readNotes({ ledger: anon }, { from, to });
 	const known = new Set(spent);

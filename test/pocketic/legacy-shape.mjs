@@ -11,7 +11,7 @@
 //   engine.sync(onScan)                                    → sync({ onScan })
 //   createNodeEngine(network, identity, options)           → createNodeEngine({ network, identity, ...options })
 //   checkReceipt(receipt, network, options)                → checkReceipt({ receipt, network, ...options })
-// Every other property (open, enable, close, moveOutFee, snapshot, fees, onPayment, keysCached) is the
+// Every other property (open, enable, close, moveOutFee, snapshot, fees, onPayment, keysCached, logStart) is the
 // engine's own.
 
 const MAPPED = {

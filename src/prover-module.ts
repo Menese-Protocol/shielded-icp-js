@@ -17,6 +17,7 @@ type Pure = Pick<
 	| 'random_field'
 	| 'shielded_address'
 	| 'tree_root'
+	| 'tree_root_from'
 >;
 
 export interface ProverModule extends Pure {

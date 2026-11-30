@@ -238,6 +238,48 @@ export const actorsFor = async (identity: Identity): Promise<Actors> => {
 
 export const poolPrincipal = (): Principal => Principal.fromText(CANISTERS.zk_ledger);
 
+/// A checkpoint of the pool's note tree: its frontier (16 levels of 4 lanes), its root and its note
+/// count, as the pool keeps one for each page of its note log.
+export interface TreeStart {
+	filled: string[];
+	root: string;
+	next_index: number;
+}
+interface CheckpointService {
+	note_tree_checkpoint: ActorMethod<
+		[bigint],
+		[] | [{ filled: string[]; root: string; next_index: bigint }]
+	>;
+}
+// The one method the client calls on a pool that keeps tree checkpoints, as the pool publishes it:
+// `note_tree_checkpoint: (page: nat64) -> (opt TreeState) query`.
+export const checkpointIdl: IDL.InterfaceFactory = ({ IDL }) => {
+	const TreeState = IDL.Record({
+		filled: IDL.Vec(IDL.Text),
+		next_index: IDL.Nat64,
+		root: IDL.Text
+	});
+	return IDL.Service({
+		note_tree_checkpoint: IDL.Func([IDL.Nat64], [IDL.Opt(TreeState)], ['query'])
+	});
+};
+
+/// The pool's tree checkpoint at or below a page of its note log, read with no identity; null when
+/// there is none. A pool that keeps no checkpoints refuses the method, and that is an error here.
+export const noteTreeCheckpoint = async (page: number): Promise<TreeStart | null> => {
+	const agent = await agentFor(new AnonymousIdentity());
+	const pool = Actor.createActor<CheckpointService>(checkpointIdl, {
+		agent,
+		canisterId: CANISTERS.zk_ledger
+	});
+	const [c] = await pool.note_tree_checkpoint(BigInt(page));
+	if (c === undefined) {
+		return null;
+	}
+	const next = Number(c.next_index);
+	return Number.isSafeInteger(next) ? { filled: c.filled, root: c.root, next_index: next } : null;
+};
+
 /// Anonymous ledger and directory actors for an explicitly given network ({ host, zkLedger,
 /// directory }), without touching the configured one: receipt checks run with these, so checking a
 /// receipt never changes what an open engine talks to.

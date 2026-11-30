@@ -120,6 +120,25 @@ The log is read whole rather than by position on purpose: asking for one note wo
 answers which note the account cares about. The copy keeps that property and removes the cost of
 reading it again. Syncs run one at a time; one asked for during another starts when it ends.
 
+### What a new device reads
+
+A pool that keeps tree checkpoints (`note_tree_checkpoint`: the note tree's frontier for each page of
+512 notes) lets a device start its copy of the log at the account's birthday instead of at the first
+page. The note scan already reads from the birthday, and every note the account owns, and every spend
+of one, is at or after it. The copy takes the pool's checkpoint whose tree holds at most that many
+notes, reads from that checkpoint's page to the tip, and gives proofs the checkpoint and the leaves
+after it. It uses a checkpoint only when the root that checkpoint gives with those leaves equals the
+root the chain's latest block records; otherwise, or on a pool without checkpoints, it reads the whole
+log as before.
+
+- An account's first device has no birthday yet (the directory holds none until its first scan), so it
+  reads the whole log; a later device recovers the birthday and starts at the checkpoint for it.
+- A claimable payment sent before the account's birthday, found by the claim search, lowers the copy
+  to the first page, not to the payment's page: the search reads every envelope, and a read starting
+  at the payment's page would point at it. A payment found by its reference lowers the copy only to
+  the page that lookup reads from anyway.
+- `engine.logStart` is the first note position the copy holds for proofs: 0 for the whole log.
+
 ### Signing out
 
 The engine keeps two IndexedDB databases on the device: the note cache, the claim search's place and
@@ -153,8 +172,8 @@ certifies on chain. A changed or substituted key is refused, whoever serves it.
   directory's canister id, so a directory reporting another key is refused. Nothing secret is written
   to storage. The note cache is sealed with a vetKey-derived key.
 - **What leaves the device.** Private transfers are submitted from a fresh one-time identity each time,
-  so the user's principal never appears on them. Address lookups and log reads are anonymous and read
-  whole pages. Only "make private" and "move out" are signed by the user, because the ICP ledger records
+  so the user's principal never appears on them. Address lookups, log reads and tree checkpoint queries
+  are anonymous, and log reads read whole pages. Only "make private" and "move out" are signed by the user, because the ICP ledger records
   those transfers anyway.
 - **Proving keys.** They are bound to the ledger's certified verifying-key anchor (see above). The ledger
   refuses to prove against keys that are not frozen.

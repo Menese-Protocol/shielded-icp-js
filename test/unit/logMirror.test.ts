@@ -103,7 +103,10 @@ describe('log mirror', () => {
 		// the last full page again (the check), the incomplete page, and the 30 new blocks
 		expect(second.sent.blocks).toBe(P + 130);
 		expect(warm.cursor).toBe(5 * P + 130);
-		expect(warm.leaves()).toEqual(Array.from({ length: 5 * P + 130 }, (_, i) => hex32('c', i)));
+		expect(warm.tree()).toEqual({
+			start: null,
+			leaves: Array.from({ length: 5 * P + 130 }, (_, i) => hex32('c', i))
+		});
 		expect(warm.spent.has(hex32('a', 2 * P + 4))).toBe(true);
 		expect(warm.spentAt.get(hex32('b', 2 * P + 4))).toBe(2 * P + 4);
 		expect(warm.spent.has(hex32('a', 2 * P + 5))).toBe(false);
@@ -149,7 +152,7 @@ describe('log mirror', () => {
 		await mirror.sync();
 
 		expect(next.sent.reads).toContain(0);
-		expect(mirror.leaves()[2 * P]).toBe(hex32('cf', 2 * P));
+		expect(mirror.leafAt(2 * P)).toBe(hex32('cf', 2 * P));
 	});
 
 	it('reads from the first page when the log is shorter than the stored copy (rewind)', async () => {

@@ -30,7 +30,7 @@ import {
 	type UnitResult
 } from './ic.js';
 import { NOTE_CACHE_DB } from './local-data.js';
-import type { LogMirror } from './log-mirror.js';
+import type { LogMirror, TreeStart } from './log-mirror.js';
 import type { PoolActor } from './pool-interface.js';
 import { sendWithWork } from './proof-work.js';
 import type { ProverModule } from './prover-module.js';
@@ -499,10 +499,11 @@ export const leavesInOrder = async (actors: {
 	ledger: PoolActor;
 	log?: LogMirror;
 }): Promise<string[]> => {
-	// an open account's copy of the log, read from the device and brought to the tip
+	// an open account's copy of the log, read from the device, held from the first page (every leaf)
+	// and brought to the tip
 	if (actors.log !== undefined) {
-		await actors.log.sync();
-		return actors.log.leaves();
+		await actors.log.cover(0);
+		return actors.log.tree().leaves;
 	}
 	const total = Number((await actors.ledger.status()).log_length);
 	if (leafCache.ledger !== CANISTERS.zk_ledger) {
@@ -532,6 +533,42 @@ export const leavesInOrder = async (actors: {
 	}
 	return leafCache.leaves.slice(0, total);
 };
+
+/// The tree a spend is proven against, and each input's position in it. With the device's copy of the
+/// log (log-mirror.ts) the tree starts at the copy's checkpoint and the prover is given only the leaves
+/// after it. A note below that start lowers the copy to the first page (the whole log, which shows
+/// nothing about the note); without a copy, every leaf is read.
+export const spendTree = async ({
+	actors,
+	commitments
+}: {
+	actors: { ledger: PoolActor; log?: LogMirror };
+	commitments: string[];
+}): Promise<{ start: TreeStart | null; leaves: string[]; positions: number[] }> => {
+	const read = async (): Promise<{ start: TreeStart | null; leaves: string[] }> => {
+		if (actors.log === undefined) {
+			return { start: null, leaves: await leavesInOrder(actors) };
+		}
+		await actors.log.sync();
+		return actors.log.tree();
+	};
+	let tree = await read();
+	let found = commitments.map((cm) => tree.leaves.indexOf(cm));
+	if (found.some((i) => i < 0) && actors.log !== undefined && tree.start !== null) {
+		await actors.log.cover(0);
+		tree = actors.log.tree();
+		found = commitments.map((cm) => tree.leaves.indexOf(cm));
+	}
+	if (found.some((i) => i < 0)) {
+		throw new Error('input note not found in public log');
+	}
+	const from = tree.start?.next_index ?? 0;
+	return { ...tree, positions: found.map((i) => from + i) };
+};
+
+/// The checkpoint as the prover takes it (`start` of a transfer witness): its frontier and note count.
+const witnessStart = (start: TreeStart | null): { filled: string[]; next_index: number } | null =>
+	start === null ? null : { filled: start.filled, next_index: start.next_index };
 
 // An account's birthday is the ledger log length at account creation — a note created before the
 // account existed cannot be its own, so first sync scans [birthday, tip] instead of from genesis.
@@ -1402,11 +1439,8 @@ export const privateTransferEx = async (
 	} else {
 		claimEnvelope = envelope;
 	}
-	const leaves = await leavesInOrder(actors);
-	const idx = inputs.map((i) => leaves.indexOf(i.note.cm));
-	if (idx.some((i) => i < 0)) {
-		throw new Error('input note not found in public log');
-	}
+	const tree = await spendTree({ actors, commitments: inputs.map((i) => i.note.cm) });
+	const idx = tree.positions;
 	const total = inputs[0].note.v + inputs[1].note.v;
 	const out = outputs[0].v + outputs[1].v;
 	if (total !== out + fee) {
@@ -1414,7 +1448,8 @@ export const privateTransferEx = async (
 	}
 
 	const witness = {
-		leaves,
+		start: witnessStart(tree.start),
+		leaves: tree.leaves,
 		in1: {
 			v: Number(inputs[0].note.v),
 			nk: inputs[0].nk,
@@ -1545,10 +1580,9 @@ export const unshield = async (
 	inNotes: [OwnedNote, OwnedNote],
 	outE8s: bigint
 ): Promise<MutationResult> => {
-	const leaves = await leavesInOrder(actors);
 	const [in1, in2] = inNotes;
-	const idx1 = leaves.indexOf(in1.cm);
-	const idx2 = leaves.indexOf(in2.cm);
+	const tree = await spendTree({ actors, commitments: [in1.cm, in2.cm] });
+	const [idx1, idx2] = tree.positions;
 	const total = in1.v + in2.v;
 	const out = outE8s;
 	// The ledger requires its network fee plus the protocol's unshield share for this amount
@@ -1567,7 +1601,8 @@ export const unshield = async (
 	const out1rcm = wasm.random_field();
 	const out2rcm = wasm.random_field();
 	const witness = {
-		leaves,
+		start: witnessStart(tree.start),
+		leaves: tree.leaves,
 		in1: { v: Number(in1.v), nk: account.nk, rho: in1.rho, rcm: in1.rcm, index: idx1 },
 		in2: { v: Number(in2.v), nk: account.nk, rho: in2.rho, rcm: in2.rcm, index: idx2 },
 		out1: { v: 0, pk: account.pk, rcm: out1rcm },
