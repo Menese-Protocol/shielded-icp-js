@@ -1,4 +1,4 @@
-// @menese/shielded-icp — private ICP for Internet Computer wallets.
+// menese-shielded-icp — private ICP for Internet Computer wallets.
 //
 // Shield ICP into a private balance, send it privately to any principal (straight into a private
 // balance, or as a claimable payment the recipient picks up on their next sign-in), take an unclaimed

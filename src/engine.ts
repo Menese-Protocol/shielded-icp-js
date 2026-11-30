@@ -121,7 +121,7 @@ export interface PrivateEngineInit {
 	network: ZkNetwork;
 	/// The signed-in user's identity (the wallet's own; the engine never sees a key it can export).
 	identity: Identity;
-	/// The two workers: with Vite, `import ProverWorker from '@menese/shielded-icp/workers/prover?worker'`.
+	/// The two workers: with Vite, `import ProverWorker from 'menese-shielded-icp/workers/prover?worker'`.
 	workers: { prover: () => ProverWorker; claimScan: () => ClaimScanWorker };
 	/// The two wasm modules; default: their location next to the package's own glue code.
 	wasm?: { prover?: WasmLocation; claimScan?: WasmLocation };

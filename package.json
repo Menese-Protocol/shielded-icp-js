@@ -1,14 +1,18 @@
 {
-	"name": "@menese/shielded-icp",
+	"name": "menese-shielded-icp",
 	"version": "0.1.0",
 	"description": "Private ICP for Internet Computer wallets: shield, send privately, claimable payments and unshield on the Menese shielded ledger. Proofs are made in the browser; keys and notes never leave it.",
 	"license": "MIT",
 	"author": "Menese DeFi Team",
 	"type": "module",
-	"sideEffects": false,
+	"sideEffects": [
+		"./dist/prover.worker.js",
+		"./dist/claim-scan.worker.js",
+		"./dist/node-worker.js"
+	],
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/Menese-Protocol/shielded-icp-js"
+		"url": "git+https://github.com/Menese-Protocol/shielded-icp-js.git"
 	},
 	"engines": {
 		"node": ">=20"
@@ -91,5 +95,23 @@
 	},
 	"bin": {
 		"shielded-icp-split-keys": "tools/split-zk-keys.mjs"
+	},
+	"homepage": "https://github.com/Menese-Protocol/shielded-icp-js#readme",
+	"bugs": {
+		"url": "https://github.com/Menese-Protocol/shielded-icp-js/issues"
+	},
+	"keywords": [
+		"internet-computer",
+		"icp",
+		"privacy",
+		"shielded",
+		"zero-knowledge",
+		"groth16",
+		"vetkeys",
+		"wallet"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": false
 	}
 }

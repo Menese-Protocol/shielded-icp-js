@@ -1,4 +1,4 @@
-# @menese/shielded-icp
+# menese-shielded-icp
 
 Private ICP for Internet Computer wallets. A user moves ICP into a private balance, sends it privately to
 any principal, and moves it back out. Amounts, balances and who paid whom are never written to any ledger.
@@ -18,11 +18,11 @@ The package is strict TypeScript on `@icp-sdk/core`, built and linted with the s
 
 ## The ledger it talks to
 
-| Canister | ID |
-|---|---|
+| Canister              | ID                            |
+| --------------------- | ----------------------------- |
 | shielded ledger (ICP) | `3pwrb-oiaaa-aaaao-bbqba-cai` |
-| shielded directory | `3gv25-yaaaa-aaaao-bbqaq-cai` |
-| ICP ledger | `ryjl3-tyaaa-aaaaa-aaaba-cai` |
+| shielded directory    | `3gv25-yaaaa-aaaao-bbqaq-cai` |
+| ICP ledger            | `ryjl3-tyaaa-aaaaa-aaaba-cai` |
 
 Both canisters are controlled by the Menese Privacy SNS (root `cwoow-saaaa-aaaaq-aafiq-cai`); every
 change to them is a DAO proposal. Their source, the reproducible builds and the 25-contributor trusted-setup
@@ -34,19 +34,19 @@ ceremony are public in
 
 The ledger charges the same fees to every app:
 
-| Action | Fee |
-|---|---|
-| make private | free (only the ICP ledger's own fees) |
-| private send | 0.1 ICP |
-| claimable payment | 0.3 ICP in total, paid by the sender |
-| move out | ICP network fee + 0.3% of the amount |
+| Action            | Fee                                   |
+| ----------------- | ------------------------------------- |
+| make private      | free (only the ICP ledger's own fees) |
+| private send      | 0.1 ICP                               |
+| claimable payment | 0.3 ICP in total, paid by the sender  |
+| move out          | ICP network fee + 0.3% of the amount  |
 
 `engine.quote(...)` returns the exact cost of an action before the user confirms it.
 
 ## Install
 
 ```sh
-npm install @menese/shielded-icp
+npm install menese-shielded-icp
 ```
 
 Peer dependencies: `@icp-sdk/core` (4 or 5) and `@dfinity/vetkeys` 0.4.0. Dependencies: `tweetnacl` and
@@ -55,11 +55,11 @@ Peer dependencies: `@icp-sdk/core` (4 or 5) and `@dfinity/vetkeys` 0.4.0. Depend
 ## Use it (Vite)
 
 ```ts
-import { PrivateEngine, mainnet } from '@menese/shielded-icp';
-import ProverWorker from '@menese/shielded-icp/workers/prover?worker';
-import ClaimScanWorker from '@menese/shielded-icp/workers/claim-scan?worker';
-import proverWasm from '@menese/shielded-icp/wasm/prover.wasm?url';
-import claimScanWasm from '@menese/shielded-icp/wasm/claim-scan.wasm?url';
+import { PrivateEngine, mainnet } from 'menese-shielded-icp';
+import ProverWorker from 'menese-shielded-icp/workers/prover?worker';
+import ClaimScanWorker from 'menese-shielded-icp/workers/claim-scan?worker';
+import proverWasm from 'menese-shielded-icp/wasm/prover.wasm?url';
+import claimScanWasm from 'menese-shielded-icp/wasm/claim-scan.wasm?url';
 
 const engine = new PrivateEngine({
 	network: mainnet({ keysBase: '/zk-keys' }),
@@ -73,7 +73,11 @@ const snapshot = await engine.sync(); // private balance, incoming claimable pay
 
 await engine.makePrivate({ amountE8s: 100_000_000n, onProgress });
 const quote = await engine.quote({ kind: 'send', amountE8s: 50_000_000n, to: recipient });
-const { reference } = await engine.sendPrivately({ to: recipient, amountE8s: 50_000_000n, onProgress });
+const { reference } = await engine.sendPrivately({
+	to: recipient,
+	amountE8s: 50_000_000n,
+	onProgress
+});
 await engine.claim({ paymentId: snapshot.incoming[0].id, onProgress });
 await engine.moveOut({ amountE8s: 25_000_000n, onProgress });
 engine.close();
@@ -139,7 +143,7 @@ Rust 1.95.0, wasm-pack 0.13.1, wasm-opt 123). Their hashes are in `WASM-HASHES.t
 `npm run test:acceptance` runs the package, built, against the real ledger and directory modules on
 PocketIC: make private, private send, claimable send and claim, receipts and move out, with exact
 balances and the pool's books after every step, across the pool's interface upgrades. It needs the
-module files named at the top of `test/pocketic/acceptance.mts`.
+module files and the `MENESE_SDK_REPO` checkout named at the top of `test/pocketic/acceptance.mts`.
 
 ## License
 

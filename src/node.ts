@@ -1,6 +1,6 @@
 // The engine in Node: a shop's server running its own payment inbox with its own identity.
 //
-//   import { createNodeEngine, verifyReceipt } from '@menese/shielded-icp/node';
+//   import { createNodeEngine, verifyReceipt } from 'menese-shielded-icp/node';
 //   const engine = createNodeEngine({ network, identity, cacheDir: './private-cache', keysDir: './zk-keys' });
 //   await engine.open();
 //   engine.onPayment((p) => markOrderPaid(p.orderId, p.reference, p.amountE8s));
