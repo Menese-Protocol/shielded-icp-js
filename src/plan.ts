@@ -163,3 +163,41 @@ export const planAction = (i: PlanInput): Plan => {
 	ctx.steps.push({ kind: 'main' }, { kind: 'part2' });
 	return done(f + f + f); // two transfers + the claim fee the recipient would otherwise pay
 };
+
+/// Making ICP private: each deposit is one ICRC-2 approve and one transfer_from, so two ICP ledger fees.
+/// The first deposit of an account also makes a second note of 1 e8s, because a transfer always spends
+/// two notes and a balance held in one note could not move.
+export interface MakePrivateInput {
+	amountE8s: bigint;
+	/// unspent notes the account holds now
+	noteCount: number;
+	/// ICP balance the deposit is paid from
+	publicE8s: bigint;
+	ledgerFeeE8s: bigint;
+}
+
+export const planMakePrivate = ({
+	amountE8s,
+	noteCount,
+	publicE8s,
+	ledgerFeeE8s
+}: MakePrivateInput): Plan => {
+	if (amountE8s <= 0n) {
+		return fail('Enter an amount.');
+	}
+	const first = noteCount === 0;
+	const deposits = first ? 2n : 1n;
+	const publicFees = deposits * 2n * ledgerFeeE8s;
+	const topUp = first ? TOP_UP_E8S : 0n;
+	if (publicE8s < amountE8s + topUp + publicFees) {
+		return fail('Not enough ICP in your ICP balance for this, including the ICP network fees.');
+	}
+	return {
+		possible: true,
+		reason: null,
+		steps: [{ kind: 'main' }, ...(first ? [{ kind: 'topUp', valueE8s: TOP_UP_E8S } as const] : [])],
+		privateFeesE8s: 0n,
+		publicFeesE8s: publicFees,
+		deliveredE8s: amountE8s
+	};
+};

@@ -40,7 +40,9 @@ export interface KeysetStore {
 	clear(): Promise<void>;
 }
 
-const DB_NAME = 'zk-ledger-keyset';
+import { KEYSET_CACHE_DB } from './local-data.js';
+
+const DB_NAME = KEYSET_CACHE_DB;
 const DB_VERSION = 1;
 const STORE = 'keysets';
 

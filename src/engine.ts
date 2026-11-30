@@ -38,7 +38,7 @@ import {
 } from './ic.js';
 import { defaultKeysetStore, type KeysetStore } from './keyset-cache.js';
 import { loadKeyset } from './keyset.js';
-import { planAction, TOP_UP_E8S, type Kind, type Plan } from './plan.js';
+import { planAction, planMakePrivate, TOP_UP_E8S, type Kind, type Plan } from './plan.js';
 import type { ProverModule } from './prover-module.js';
 import {
 	checkReceipt,
@@ -275,6 +275,8 @@ export class PrivateEngine {
 	private claimsCursor = 0;
 	private scanPool: ScanPool | null = null;
 	private scanPoolReady: Promise<ScanPool> | null = null;
+	/// set once a sync has completed: the note set and balances below come from the ledger
+	private synced = false;
 	private readonly net: ZkNetwork;
 	private readonly identity: Identity;
 	private readonly init: PrivateEngineInit;
@@ -530,6 +532,7 @@ export class PrivateEngine {
 			pendingSent,
 			received
 		};
+		this.synced = true;
 		await this.report(received);
 		return this.snapshot;
 	}
@@ -752,6 +755,15 @@ export class PrivateEngine {
 		});
 	}
 
+	private planMakePrivate(amount: bigint): Plan {
+		return planMakePrivate({
+			amountE8s: amount,
+			noteCount: this.notes.length,
+			publicE8s: this.snapshot.publicE8s,
+			ledgerFeeE8s: this.fees.ledgerE8s
+		});
+	}
+
 	private stepsFor(plan: Pick<Plan, 'steps'>, main: StepId[]): StepId[] {
 		const prep = plan.steps.some((s) => s.kind === 'topUp' || s.kind === 'merge');
 		return [
@@ -768,10 +780,27 @@ export class PrivateEngine {
 		amountE8s,
 		to
 	}: {
-		kind: 'send' | 'moveOut';
+		kind: 'makePrivate' | 'send' | 'moveOut';
 		amountE8s: bigint;
 		to?: string;
 	}): Promise<Quote> {
+		if (kind === 'makePrivate') {
+			const plan = this.planMakePrivate(amountE8s);
+			return {
+				possible: plan.possible,
+				reason: plan.reason,
+				privateFeesE8s: plan.privateFeesE8s,
+				publicFeesE8s: plan.publicFeesE8s,
+				claimable: false,
+				steps: [
+					...(this.keys === null ? (['keys'] as StepId[]) : []),
+					'prove',
+					'approve',
+					'submit',
+					'confirm'
+				]
+			};
+		}
 		let k: Kind = kind;
 		let claimable = false;
 		if (kind === 'send') {
@@ -885,6 +914,18 @@ export class PrivateEngine {
 		onProgress: OnProgress;
 	}): Promise<void> {
 		const amount = amountE8s;
+		// refused before anything moves: a first deposit that ran out of ICP after the main note would
+		// leave the balance in one note, which cannot move until another arrives
+		// against the notes the account holds (a first deposit adds a second note) and the ICP balance now
+		if (!this.synced) {
+			await this.sync();
+		}
+		const { actors: payer } = this.open_;
+		this.snapshot.publicE8s = BigInt(await tokenBalance(payer, payer.principal));
+		const plan = this.planMakePrivate(amount);
+		if (!plan.possible) {
+			throw new Error(plan.reason ?? 'Not possible');
+		}
 		// a balance held in one note cannot move: the first time, add a second (1 e8s) note as well
 		const second = this.notes.length === 0;
 		const steps: StepId[] = [

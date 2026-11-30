@@ -93,6 +93,13 @@ submission and the final sync.
 `isPrivateEnabled({ network, principal })` answers with one anonymous query whether an account has a
 private balance, without loading the engine.
 
+### Signing out
+
+The engine keeps two IndexedDB databases on the device: the note cache (sealed with a key derived
+from the account's vetKey) and the proving-key cache (public bytes). Neither holds a secret, but
+either shows that the device has used a private balance. A wallet that clears its storage on
+sign-out calls `clearLocalData()` as well (after `engine.close()`).
+
 ### Content Security Policy
 
 The page needs `'wasm-unsafe-eval'` in `script-src`, workers from `'self'`, and `connect-src` to

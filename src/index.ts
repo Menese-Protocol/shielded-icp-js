@@ -18,6 +18,7 @@ export {
 	type ZkNetwork
 } from './engine.js';
 export type { KeysetStore } from './keyset-cache.js';
+export { KEYSET_CACHE_DB, NOTE_CACHE_DB, clearLocalData } from './local-data.js';
 export { ICP_LEDGER, SHIELDED_DIRECTORY, SHIELDED_LEDGER, mainnet } from './mainnet.js';
 export type { Receipt } from './receipt-core.js';
 export {

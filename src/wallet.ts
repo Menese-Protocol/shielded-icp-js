@@ -29,6 +29,7 @@ import {
 	type TokenActor,
 	type UnitResult
 } from './ic.js';
+import { NOTE_CACHE_DB } from './local-data.js';
 import type { PoolActor } from './pool-interface.js';
 import { sendWithWork } from './proof-work.js';
 import type { ProverModule } from './prover-module.js';
@@ -1201,7 +1202,7 @@ export const syncWallet = async (
 };
 
 // IndexedDB-backed store for the browser; tests inject their own {get,set,delete}.
-export const indexedDbStore = (dbName = 'picp-readpath', storeName = 'cache'): CacheStore => {
+export const indexedDbStore = (dbName = NOTE_CACHE_DB, storeName = 'cache'): CacheStore => {
 	const open = (): Promise<IDBDatabase> =>
 		new Promise((resolve, reject) => {
 			const req = indexedDB.open(dbName, 1);

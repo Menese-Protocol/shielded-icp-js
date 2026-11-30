@@ -1,6 +1,6 @@
 {
 	"name": "menese-shielded-icp",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Private ICP for Internet Computer wallets: shield, send privately, claimable payments and unshield on the Menese shielded ledger. Proofs are made in the browser; keys and notes never leave it.",
 	"license": "MIT",
 	"author": "Menese DeFi Team",
@@ -25,6 +25,10 @@
 		"./node": {
 			"types": "./dist/node.d.ts",
 			"import": "./dist/node.js"
+		},
+		"./local-data": {
+			"types": "./dist/local-data.d.ts",
+			"import": "./dist/local-data.js"
 		},
 		"./workers/prover": {
 			"types": "./dist/prover.worker.d.ts",
