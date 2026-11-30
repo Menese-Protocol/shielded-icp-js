@@ -23,6 +23,19 @@ export interface IncomingPayment {
 	receivedAt: number;
 }
 
+/// What engine.findPayment found for a payment reference.
+export type FindPaymentResult =
+	| { payment: IncomingPayment }
+	| {
+			error:
+				| 'reference-invalid'
+				| 'reference-direct'
+				| 'reference-not-found'
+				| 'payment-incomplete'
+				| 'payment-settled'
+				| 'payment-below-fee';
+	  };
+
 export interface Fees {
 	/// Flat protocol fee per private send.
 	sendE8s: bigint;

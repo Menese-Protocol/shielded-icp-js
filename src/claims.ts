@@ -12,20 +12,25 @@ import { IbeCiphertext, type DerivedPublicKey, type VetKey } from '@dfinity/vetk
 import { Principal } from '@icp-sdk/core/principal';
 import nacl from 'tweetnacl';
 import type { ShieldedAccount } from './account.js';
+import { BLOCKS_PER_PAGE, CANISTERS, HOST } from './config.js';
 import type { ClaimRecord } from './declarations/zk_ledger_h.types.js';
 import { CLAIM_PAYLOAD_LEN, claimBinding, concat, sealClaim } from './envelope.js';
 import { blob, bytesToHex, hexToBytes } from './hex.js';
 import { anonymousLedger, type DirectoryActor } from './ic.js';
+import type { LogMirror } from './log-mirror.js';
 import type { PoolActor } from './pool-interface.js';
 import type { ProverModule } from './prover-module.js';
 import {
 	boundOrderId,
 	newPayment,
+	openCacheRecord,
 	openEnvelope,
 	orderIdBytes,
 	privateTransferEx,
 	readNotes,
+	sealCacheRecord,
 	ZERO_FIELD,
+	type CacheStore,
 	type ClaimMemo,
 	type LogRecord,
 	type OrderId,
@@ -406,6 +411,26 @@ export const sendClaimable = async (
 const notesByPosition = async (anon: PoolActor): Promise<Map<number, LogRecord>> =>
 	new Map((await readNotes({ ledger: anon })).map((b) => [b.position, b]));
 
+/// The log's block at a position.
+type BlockAt = (position: number) => Promise<LogRecord | undefined>;
+
+/// Blocks from the device's copy of the log (log-mirror.ts), brought to the tip first; a block it
+/// cannot give, or every block when there is no copy, comes from one bulk read of the whole log.
+const blockSource = async ({ log }: { log?: LogMirror | null }): Promise<BlockAt> => {
+	let whole: Promise<Map<number, LogRecord>> | null = null;
+	const fromNetwork: BlockAt = async (position) => {
+		whole ??= anonymousLedger().then(notesByPosition);
+		return (await whole).get(position);
+	};
+	if (log === undefined || log === null) {
+		return fromNetwork;
+	}
+	await log.sync();
+	return async (position) =>
+		(position < log.cursor ? await log.blockAt(position).catch(() => undefined) : undefined) ??
+		(await fromNetwork(position));
+};
+
 /// A claimable note found for this account (or rebuilt from the sender's own memo).
 export interface FoundClaim extends ClaimPayload {
 	position: number;
@@ -419,9 +444,10 @@ export interface FoundClaim extends ClaimPayload {
 	to?: string;
 }
 
-/// Rebuild opened envelopes into spendable notes, each checked against the public log.
+/// Rebuild opened envelopes into spendable notes, each checked against the public log (`blocks`
+/// is read only when an envelope opened).
 const rebuild = async (
-	anon: PoolActor,
+	blocksOf: () => Promise<BlockAt>,
 	wasm: Wasm,
 	opened: { p: ClaimPayload; r: ClaimRecord }[],
 	spent: Set<string>
@@ -430,10 +456,10 @@ const rebuild = async (
 	if (opened.length === 0) {
 		return found;
 	}
-	const blocks = await notesByPosition(anon);
+	const blockAt = await blocksOf();
 	for (const { p, r } of opened) {
 		const position = Number(r.note_position);
-		const block = blocks.get(position);
+		const block = await blockAt(position);
 		if (block !== undefined) {
 			const [rho] = block.nullifiers; // output_1's rho is the transfer's first nullifier
 			const pk = wasm.shielded_address(p.otkNk);
@@ -486,11 +512,14 @@ export const scanClaims = async (
 		pageSize = 500,
 		spent = new Set<string>(),
 		onProgress = null,
-		scanner = null
+		scanner = null,
+		log = null
 	}: {
 		from?: number;
 		pageSize?: number;
 		spent?: Set<string>;
+		/// the device's copy of the log, for the blocks behind what the scan finds
+		log?: LogMirror | null;
 		onProgress?: ((done: number, total: number) => void) | null;
 		scanner?: EnvelopeScanner | null;
 	} = {}
@@ -519,8 +548,17 @@ export const scanClaims = async (
 			onProgress(done, total - from);
 		}
 	}
-	return { claims: await rebuild(anon, wasm, opened, spent), cursor: total };
+	return {
+		claims: await rebuild(() => blockSource({ log }), wasm, opened, spent),
+		cursor: total
+	};
 };
+
+/// Where a reference lookup starts reading the note log: the start of the log page that holds the
+/// earliest note of EVERY envelope on the envelope pages read (not only the ones that opened), so
+/// the range read says nothing about which of them is the payment.
+export const referenceLogFrom = (notePositions: number[]): number =>
+	Math.floor(Math.min(...notePositions) / BLOCKS_PER_PAGE) * BLOCKS_PER_PAGE;
 
 /// Find a payment by its reference: read the page(s) of 100 envelopes holding the referenced
 /// indices (whoever answers learns only the pages) and open just those envelopes. Returns the
@@ -529,7 +567,7 @@ export const claimsByReference = async (
 	wasm: Wasm,
 	vetKey: VetKey,
 	reference: string,
-	{ spent = new Set<string>() }: { spent?: Set<string> } = {}
+	{ spent = new Set<string>(), log = null }: { spent?: Set<string>; log?: LogMirror | null } = {}
 ): Promise<{ claims: FoundClaim[] } | { error: 'reference-invalid' | 'reference-not-found' }> => {
 	const indices = parseReference(reference);
 	if (indices === null) {
@@ -555,7 +593,247 @@ export const claimsByReference = async (
 	if (opened.length === 0) {
 		return { error: 'reference-not-found' };
 	}
-	return { claims: await rebuild(anon, wasm, opened, spent) };
+	// With the device's copy of the log (log-mirror.ts) brought to the tip without reading it from the
+	// first page, the blocks and the spent set come from it.
+	if (log !== null && (await log.catchUp())) {
+		return {
+			claims: await rebuild(
+				() => blockSource({ log }),
+				wasm,
+				opened,
+				new Set([...spent, ...log.spent])
+			)
+		};
+	}
+	// Otherwise the note log is read once, anonymously, from the page holding the earliest note of every
+	// envelope on the pages just read, to the tip. That range holds every note those envelopes could
+	// open, so whoever answers learns nothing the envelope pages did not already show; and it holds
+	// every later block, so it holds any spend of the payment's notes (a note is spent only after it
+	// is written). Its cost follows the payment's age, not the ledger's size.
+	const from = referenceLogFrom([...records.values()].map((r) => Number(r.note_position)));
+	const to = Number((await anon.status()).log_length);
+	const range = await readNotes({ ledger: anon }, { from, to });
+	const known = new Set(spent);
+	for (const rec of range) {
+		for (const nf of rec.nullifiers) {
+			known.add(nf);
+		}
+	}
+	// these blocks continue the device's copy when it holds everything before them
+	await log?.extend({ from, to, records: range }).catch(() => undefined);
+	const blocks = new Map(range.map((b) => [b.position, b]));
+	return {
+		claims: await rebuild(
+			() => Promise.resolve((position: number) => Promise.resolve(blocks.get(position))),
+			wasm,
+			opened,
+			known
+		)
+	};
+};
+
+// ---- the claim scan's place, kept on the device ----
+// Finding claimable payments means trying the vetKey on every envelope in the claim log. The log
+// is append-only, so a device keeps how far it has scanned and what it found, sealed like the note
+// cache (sealCacheRecord: the account's vetKey-derived key), and the next scan starts there. The
+// record is bound to the ledger canister and host and to the envelope just below its cursor: a
+// shorter log (rewind, reinstall), another envelope at that index (a different log), another
+// ledger, or a record this account cannot open is discarded and the scan starts from the first
+// envelope. Correctness never depends on the record: spent flags are always recomputed from the
+// current spent set, and a discarded record only costs a full scan.
+
+const CLAIMS_CACHE_KEY = 'picp-claims-cache/v1';
+
+interface SerializedClaim {
+	part: number;
+	parts: number;
+	v: string;
+	rcm: string;
+	otkNk: string;
+	position: number;
+	index?: number;
+	time?: string;
+	note: { v: string; rho: string; rcm: string; cm: string };
+	nk: string;
+	nf?: string;
+	pay?: PayFields;
+	to?: string;
+}
+
+interface ClaimsCacheRecord {
+	canisterId: string;
+	host: string;
+	cursor: number;
+	anchor: string;
+	claims: SerializedClaim[];
+}
+
+const serializeClaim = (c: FoundClaim): SerializedClaim => ({
+	part: c.part,
+	parts: c.parts,
+	v: c.v.toString(),
+	rcm: c.rcm,
+	otkNk: c.otkNk,
+	position: c.position,
+	...(c.index !== undefined ? { index: c.index } : {}),
+	...(c.time !== undefined ? { time: c.time.toString() } : {}),
+	note: { v: c.note.v.toString(), rho: c.note.rho, rcm: c.note.rcm, cm: c.note.cm },
+	nk: c.nk,
+	...(c.nf !== undefined ? { nf: c.nf } : {}),
+	...(c.pay !== undefined ? { pay: c.pay } : {}),
+	...(c.to !== undefined ? { to: c.to } : {})
+});
+
+const deserializeClaim = (c: SerializedClaim): FoundClaim => ({
+	part: c.part,
+	parts: c.parts,
+	v: BigInt(c.v),
+	rcm: c.rcm,
+	otkNk: c.otkNk,
+	position: c.position,
+	...(c.index !== undefined ? { index: c.index } : {}),
+	...(c.time !== undefined ? { time: BigInt(c.time) } : {}),
+	note: { v: BigInt(c.note.v), rho: c.note.rho, rcm: c.note.rcm, cm: c.note.cm },
+	nk: c.nk,
+	...(c.nf !== undefined ? { nf: c.nf } : {}),
+	// spent is never trusted from the device: the caller recomputes it from the current spent set
+	spent: false,
+	...(c.pay !== undefined ? { pay: c.pay } : {}),
+	...(c.to !== undefined ? { to: c.to } : {})
+});
+
+/// The envelope just below `cursor`, as hex ("genesis" at 0). Reads the whole 100-envelope page that
+/// holds it and selects locally, so whoever answers learns the page and not the exact cursor (the
+/// note cache's anchor does the same with its 512-block pages).
+const claimsAnchor = async ({
+	anon,
+	cursor
+}: {
+	anon: PoolActor;
+	cursor: number;
+}): Promise<string | null> => {
+	if (cursor <= 0) {
+		return 'genesis';
+	}
+	const start = Math.floor((cursor - 1) / CLAIM_PAGE) * CLAIM_PAGE;
+	const page = await anon.claim_envelopes(BigInt(start), BigInt(CLAIM_PAGE));
+	const record = page.records.find((r) => Number(r.index) === cursor - 1);
+	return record === undefined ? null : bytesToHex(blob(record.envelope));
+};
+
+const isClaimsCacheRecord = (value: unknown): value is ClaimsCacheRecord => {
+	if (typeof value !== 'object' || value === null) {
+		return false;
+	}
+	const r = value as Partial<ClaimsCacheRecord>;
+	return (
+		typeof r.canisterId === 'string' &&
+		typeof r.host === 'string' &&
+		typeof r.cursor === 'number' &&
+		Number.isSafeInteger(r.cursor) &&
+		r.cursor >= 0 &&
+		typeof r.anchor === 'string' &&
+		Array.isArray(r.claims)
+	);
+};
+
+/// The scan's place and finds from an earlier session, or null (scan from the first envelope).
+export const loadClaimsCache = async ({
+	account,
+	store
+}: {
+	account: Partial<Pick<ShieldedAccount, 'custody' | 'cacheKey'>>;
+	store: CacheStore | null;
+}): Promise<{ cursor: number; claims: FoundClaim[] } | null> => {
+	if (store === null) {
+		return null;
+	}
+	const record = openCacheRecord({ account, stored: await store.get(CLAIMS_CACHE_KEY) });
+	if (!isClaimsCacheRecord(record)) {
+		return null;
+	}
+	if (record.canisterId !== CANISTERS.zk_ledger || record.host !== HOST) {
+		return null;
+	}
+	const anon = await anonymousLedger();
+	const total = Number((await anon.claim_status()).total);
+	if (total < record.cursor) {
+		return null;
+	}
+	if ((await claimsAnchor({ anon, cursor: record.cursor })) !== record.anchor) {
+		return null;
+	}
+	try {
+		return { cursor: record.cursor, claims: record.claims.map(deserializeClaim) };
+	} catch {
+		return null;
+	}
+};
+
+/// Keep the scan's place and finds for the next session. False when this account keeps no cache.
+export const saveClaimsCache = async ({
+	account,
+	cursor,
+	claims,
+	store
+}: {
+	account: Partial<Pick<ShieldedAccount, 'custody' | 'cacheKey'>>;
+	cursor: number;
+	claims: FoundClaim[];
+	store: CacheStore | null;
+}): Promise<boolean> => {
+	if (store === null) {
+		return false;
+	}
+	const anchor = await claimsAnchor({ anon: await anonymousLedger(), cursor });
+	if (anchor === null) {
+		return false;
+	}
+	const record: ClaimsCacheRecord = {
+		canisterId: CANISTERS.zk_ledger,
+		host: HOST,
+		cursor,
+		anchor,
+		claims: claims.map(serializeClaim)
+	};
+	const sealed = sealCacheRecord({ account, record });
+	if (sealed === null) {
+		return false;
+	}
+	await store.set(CLAIMS_CACHE_KEY, sealed);
+	return true;
+};
+
+/// One claim scan: resume from `known` (this session's place), else from the device's record, else
+/// from the first envelope; scan the envelopes added since; keep the result on the device. Earlier
+/// finds stay known, one entry per note, each with its spent flag recomputed from `spent`. A failed
+/// write leaves the record as it was: the next session then scans a little more, never less.
+export const syncClaims = async ({
+	account,
+	store,
+	known,
+	spent,
+	nullifierOf,
+	scan
+}: {
+	account: Partial<Pick<ShieldedAccount, 'custody' | 'cacheKey'>>;
+	store: CacheStore | null;
+	known: { cursor: number; claims: FoundClaim[] } | null;
+	spent: Set<string>;
+	nullifierOf: (claim: FoundClaim) => string;
+	scan: (from: number) => Promise<{ claims: FoundClaim[]; cursor: number }>;
+}): Promise<{ cursor: number; claims: FoundClaim[]; scanned: number }> => {
+	const start = known ?? (await loadClaimsCache({ account, store })) ?? { cursor: 0, claims: [] };
+	const fresh = await scan(start.cursor);
+	const byNote = new Map<string, FoundClaim>();
+	for (const c of [...start.claims, ...fresh.claims]) {
+		byNote.set(c.note.cm, { ...c, spent: spent.has(nullifierOf(c)) });
+	}
+	const claims = [...byNote.values()];
+	if (fresh.cursor !== start.cursor || fresh.claims.length > 0) {
+		await saveClaimsCache({ account, cursor: fresh.cursor, claims, store }).catch(() => false);
+	}
+	return { cursor: fresh.cursor, claims, scanned: fresh.cursor - start.cursor };
 };
 
 export interface PaymentGroup {
@@ -646,14 +924,15 @@ export const pendingFromMemos = async (
 	wasm: Wasm,
 	owned: OwnedNote[],
 	spent: Set<string> = new Set<string>(),
-	senderNk: string | null = null
+	senderNk: string | null = null,
+	log: LogMirror | null = null
 ): Promise<PendingPayment[]> => {
 	const notes: FoundClaim[] = [];
 	const memos = owned.filter((change) => change.claim?.kind === 'claimable');
 	if (memos.length === 0) {
 		return [];
 	}
-	const blocks = await notesByPosition(await anonymousLedger());
+	const blockAt = await blockSource({ log });
 	const seen = new Set<string>();
 	const add = (n: FoundClaim): void => {
 		const key = `${n.otkNk}:${n.part}`;
@@ -666,14 +945,13 @@ export const pendingFromMemos = async (
 		const m = change.claim as ClaimMemo;
 		if (senderNk !== null && Array.isArray(m.w)) {
 			const pk = wasm.shielded_address(m.otk_nk);
-			m.w.forEach((value, part) => {
-				if (seen.has(`${m.otk_nk}:${part}`)) {
-					return;
-				}
+			// a part already found (its own memo, or an earlier walk) is not looked for again
+			const missing = [...m.w.entries()].filter(([part]) => !seen.has(`${m.otk_nk}:${part}`));
+			for (const [part, value] of missing) {
 				const v = BigInt(value);
 				const box = claimNoteBox(m.otk_nk);
 				for (let position = change.position - 2; position >= 0; position--) {
-					const b = blocks.get(position);
+					const b = await blockAt(position);
 					if (b !== undefined && b.nullifiers.length > 0) {
 						const [rho] = b.nullifiers;
 						// this client version seals the claim note to the one-time key's box key; earlier ones
@@ -699,9 +977,9 @@ export const pendingFromMemos = async (
 						}
 					}
 				}
-			});
+			}
 		}
-		const block = blocks.get(change.position - 1);
+		const block = await blockAt(change.position - 1);
 		if (block !== undefined) {
 			const [rho] = block.nullifiers;
 			const pk = wasm.shielded_address(m.otk_nk);

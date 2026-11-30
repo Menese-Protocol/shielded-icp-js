@@ -79,6 +79,9 @@ const { reference } = await engine.sendPrivately({
 	onProgress
 });
 await engine.claim({ paymentId: snapshot.incoming[0].id, onProgress });
+// a payment the sender shared the reference of: found without searching every envelope
+const found = await engine.findPayment({ reference: '41-42-3' });
+if ('payment' in found) await engine.claim({ paymentId: found.payment.id, onProgress });
 await engine.moveOut({ amountE8s: 25_000_000n, onProgress });
 engine.close();
 ```
@@ -93,10 +96,35 @@ submission and the final sync.
 `isPrivateEnabled({ network, principal })` answers with one anonymous query whether an account has a
 private balance, without loading the engine.
 
+`findPayment({ reference })` finds a claimable payment by the reference its sender shared, without
+the search of every envelope: it opens only the envelopes the reference names, and reads the note log
+from the page holding the earliest note on their envelope page (or takes it from the device's copy).
+It answers `{ payment }`, ready to claim, or `{ error }` with why there is nothing to claim:
+`reference-invalid`, `reference-direct`, `reference-not-found`, `payment-incomplete`,
+`payment-settled` or `payment-below-fee`.
+
+### What a returning device reads
+
+With a store (IndexedDB in a browser, `cacheDir` in Node) and a vetKey-derived cache key, the engine
+keeps three records on the device, each sealed with that key, bound to the ledger, and checked
+against the chain before use; one that does not match is discarded and read again:
+
+- the note cache: the account's own notes and how far the log was scanned for them;
+- the claim search's place: how far the envelopes of claimable payments were searched and what was
+  found, so the next session searches only envelopes added since;
+- a copy of the public note log, in pages of 512 records that never change: the spent set, the
+  Merkle tree every proof needs, and the blocks behind claimable payments come from it, so the next
+  session reads only the last stored page (to check it) and what follows.
+
+The log is read whole rather than by position on purpose: asking for one note would tell whoever
+answers which note the account cares about. The copy keeps that property and removes the cost of
+reading it again. Syncs run one at a time; one asked for during another starts when it ends.
+
 ### Signing out
 
-The engine keeps two IndexedDB databases on the device: the note cache (sealed with a key derived
-from the account's vetKey) and the proving-key cache (public bytes). Neither holds a secret, but
+The engine keeps two IndexedDB databases on the device: the note cache, the claim search's place and
+the copy of the note log (sealed with a key derived from the account's vetKey), and the proving-key
+cache (public bytes). Neither holds a secret, but
 either shows that the device has used a private balance. A wallet that clears its storage on
 sign-out calls `clearLocalData()` as well (after `engine.close()`).
 

@@ -12,6 +12,7 @@ import { Ed25519KeyIdentity } from '@icp-sdk/core/identity';
 import { Principal } from '@icp-sdk/core/principal';
 import { CANISTERS, HOST } from './config.js';
 // The pool actor encodes each call with the bindings of the interface the pool publishes.
+import type { LogMirror } from './log-mirror.js';
 import { poolActor, type PoolActor } from './pool-interface.js';
 
 // ---- the ICRC-1/2 surface the client uses on the pool's token (ICP on mainnet) ----
@@ -166,6 +167,8 @@ export interface Actors {
 	ledger: PoolActor;
 	token: TokenActor;
 	directory: DirectoryActor;
+	/// the device's copy of the note log, once the account is open (log-mirror.ts)
+	log?: LogMirror;
 }
 
 /// Anonymous ledger and directory actors (receipt checks).

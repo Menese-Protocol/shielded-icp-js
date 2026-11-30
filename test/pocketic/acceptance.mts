@@ -31,7 +31,8 @@
 //                      stop it at PIC_DANGER
 //
 //   node --import tsx test/pocketic/acceptance.mts
-import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, appendFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, rmSync, appendFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -380,16 +381,30 @@ try {
     check(a2.private - a3.private === amounts.claimable + qc.privateFeesE8s - topUps, `${phase} claimable send: sender private -${amounts.claimable + qc.privateFeesE8s - topUps} (the amount and the quoted fees, less the top-ups)`);
     check(a2.public - a3.public === qc.publicFeesE8s + topUps, `${phase} claimable send: sender public -${qc.publicFeesE8s + topUps} (the quoted public fees and the top-ups)`);
     await claimer.engine.open();
-    const c0 = await snap(claimer);
-    const inc = c0.s.incoming.find((x: any) => x.reference === sc.reference);
-    check(!!inc && inc.amountE8s === amounts.claimable && c0.private === 0n, `${phase} claim: the payment of ${inc?.amountE8s} is waiting for the claimer`);
-    await claimer.engine.claim(inc.id, nothing);
+    // the payment by its reference alone, before any scan: only the envelopes the reference names are opened
+    const byRef = await claimer.engine.findPayment({ reference: sc.reference });
+    check("payment" in byRef && byRef.payment.amountE8s === amounts.claimable && byRef.payment.reference === sc.reference && claimer.engine.snapshot.incoming.some((x: any) => x.id === byRef.payment.id), `${phase} claim by reference: found without a scan, ${"payment" in byRef ? byRef.payment.amountE8s : show(byRef)}`);
+    // claimed as a wallet claims from a reference: straight away, with no sync (no scan) before it
+    await claimer.engine.claim(byRef.payment.id, nothing);
     const c1 = await snap(claimer);
     check(c1.private === amounts.claimable && c1.s.incoming.length === 0, `${phase} claim: claimer private ${c1.private}`);
     const rcc = await sdk.checkReceipt(await claimer.engine.receipt(sc.reference), { ...net });
     check(rcc.valid && rcc.payment.kind === "claimable" && rcc.payment.amountE8s === amounts.claimable, `${phase} claimable receipt: valid, ${rcc.payment?.amountE8s}`);
     k1 = await books(`${phase} claimable send and claim`, idl);
     check(k1.revenue - k.revenue === 3n * SEND_FEE, `${phase} claimable send and claim: revenue +${3n * SEND_FEE}`);
+    // the claim scan's place, kept on the device: a first session scans every envelope, the next one none
+    const cacheDir = mkdtempSync(join(tmpdir(), "claims-cache-"));
+    const scanned = async () => {
+      const e = sdk.createNodeEngine({ ...net }, claimer.identity, { keysDir: KEYS, scanWorkers: 1, cacheDir });
+      await e.open();
+      let n = 0;
+      const s = await e.sync((done: number) => { n = done; });
+      e.close();
+      return { n, received: s.received.map((r: any) => `${r.reference}:${r.status}`).sort().join(",") };
+    };
+    const cold = await scanned();
+    const warm = await scanned();
+    check(cold.n > 0 && warm.n === 0 && warm.received === cold.received && cold.received.includes(sc.reference), `${phase} claim scan: a new device scans ${cold.n} envelopes, the next session ${warm.n}, with the same payments (${warm.received})`);
     k = k1;
     // withdrawal
     const b2 = await snap(b);

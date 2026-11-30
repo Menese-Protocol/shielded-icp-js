@@ -33,6 +33,7 @@ export {
 	moveOutFee,
 	parseIcp,
 	type Fees,
+	type FindPaymentResult,
 	type IncomingPayment,
 	type OnProgress,
 	type PendingSent,

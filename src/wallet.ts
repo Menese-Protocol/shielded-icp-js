@@ -30,6 +30,7 @@ import {
 	type UnitResult
 } from './ic.js';
 import { NOTE_CACHE_DB } from './local-data.js';
+import type { LogMirror } from './log-mirror.js';
 import type { PoolActor } from './pool-interface.js';
 import { sendWithWork } from './proof-work.js';
 import type { ProverModule } from './prover-module.js';
@@ -494,7 +495,15 @@ const leafCache: { ledger: string | null; leaves: string[]; filling: Promise<voi
 	leaves: [],
 	filling: null
 };
-export const leavesInOrder = async (actors: { ledger: PoolActor }): Promise<string[]> => {
+export const leavesInOrder = async (actors: {
+	ledger: PoolActor;
+	log?: LogMirror;
+}): Promise<string[]> => {
+	// an open account's copy of the log, read from the device and brought to the tip
+	if (actors.log !== undefined) {
+		await actors.log.sync();
+		return actors.log.leaves();
+	}
 	const total = Number((await actors.ledger.status()).log_length);
 	if (leafCache.ledger !== CANISTERS.zk_ledger) {
 		leafCache.ledger = CANISTERS.zk_ledger;
@@ -823,7 +832,7 @@ const deserializeReceived = (r: SerializedReceived): ReceivedRecord => ({
 	...(r.pay ? { pay: r.pay } : {})
 });
 
-type CacheAccount = Pick<ShieldedAccount, 'custody' | 'cacheKey'>;
+export type CacheAccount = Pick<ShieldedAccount, 'custody' | 'cacheKey'>;
 type BirthdayAccount = Pick<ShieldedAccount, 'custody' | 'cacheKey' | 'birthdayKey'>;
 
 const cacheable = (account: Partial<CacheAccount>): account is CacheAccount =>
@@ -935,6 +944,53 @@ export const loadCache = async (
 		birthday: record.birthday,
 		received: record.received.map(deserializeReceived)
 	};
+};
+
+/// Seal another cache record the same way as the note cache (nacl.secretbox under the account's
+/// vetKey-derived cache key, a fresh nonce in front). Null when the account keeps no cache.
+export const sealCacheRecord = ({
+	account,
+	record
+}: {
+	account: Partial<CacheAccount>;
+	record: unknown;
+}): Uint8Array | null => {
+	if (!cacheable(account)) {
+		return null;
+	}
+	const nonce = randomBytes(24);
+	const boxed = nacl.secretbox(
+		new TextEncoder().encode(JSON.stringify(record)),
+		nonce,
+		account.cacheKey
+	);
+	const sealed = new Uint8Array(24 + boxed.length);
+	sealed.set(nonce, 0);
+	sealed.set(boxed, 24);
+	return sealed;
+};
+
+/// Open a record sealed by sealCacheRecord: its parsed JSON, or null when absent, not this account's,
+/// tampered with, or not JSON.
+export const openCacheRecord = ({
+	account,
+	stored
+}: {
+	account: Partial<CacheAccount>;
+	stored: unknown;
+}): unknown => {
+	if (!cacheable(account) || !(stored instanceof Uint8Array) || stored.length < 24 + 16) {
+		return null;
+	}
+	const opened = nacl.secretbox.open(stored.slice(24), stored.slice(0, 24), account.cacheKey);
+	if (!opened) {
+		return null;
+	}
+	try {
+		return JSON.parse(new TextDecoder().decode(opened)) as unknown;
+	} catch {
+		return null;
+	}
 };
 
 // ---- device-portable account birthday (vetKey-sealed directory record) ----

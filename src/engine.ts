@@ -14,6 +14,7 @@ import type { Principal } from '@icp-sdk/core/principal';
 import { encPkHex, vetkeyShieldedAccountFor, type ShieldedAccount } from './account.js';
 import { createScanPool, type ScanPool } from './claim-scan.js';
 import {
+	claimsByReference,
 	formatNoteReference,
 	formatReference,
 	groupPayments,
@@ -23,6 +24,7 @@ import {
 	scanClaims,
 	sendClaimable,
 	sweepOneTime,
+	syncClaims,
 	type FoundClaim,
 	type PaymentGroup
 } from './claims.js';
@@ -38,6 +40,7 @@ import {
 } from './ic.js';
 import { defaultKeysetStore, type KeysetStore } from './keyset-cache.js';
 import { loadKeyset } from './keyset.js';
+import { createLogMirror, type LogMirror } from './log-mirror.js';
 import { planAction, planMakePrivate, TOP_UP_E8S, type Kind, type Plan } from './plan.js';
 import type { ProverModule } from './prover-module.js';
 import {
@@ -53,6 +56,7 @@ import {
 } from './receipt-core.js';
 import type {
 	Fees,
+	FindPaymentResult,
 	IncomingPayment,
 	OnProgress,
 	PendingSent,
@@ -69,7 +73,6 @@ import {
 	orderIdBytes,
 	orderIdFrom,
 	privateTransfer,
-	readNotes,
 	registerInDirectory,
 	shield,
 	syncWallet,
@@ -265,10 +268,8 @@ export class PrivateEngine {
 	private nextId = 0;
 	private onProved: (() => void) | null = null;
 	private onApproved: (() => void) | null = null;
-	private readonly spent = new Set<string>();
-	/// nullifier → log position of output 1 of the transfer that spent it
-	private readonly spentAt = new Map<string, number>();
-	private spentCursor = 0;
+	/// the note log, kept on the device (log-mirror.ts): the spent set, the leaves and the blocks
+	private log: LogMirror | null = null;
 	private receivedNotes: ReceivedRecord[] = [];
 	/// claimable payments to this account whose parts are spent: who spent them (by reference)
 	private readonly settled = new Map<string, Settled>();
@@ -278,6 +279,8 @@ export class PrivateEngine {
 	private notes: OwnedNote[] = [];
 	private claimsFound: FoundClaim[] = [];
 	private claimsCursor = 0;
+	/// set once claimsCursor/claimsFound hold this session's place (from the device's record or a scan)
+	private claimsKnown = false;
 	private scanPool: ScanPool | null = null;
 	private scanPoolReady: Promise<ScanPool> | null = null;
 	/// set once a sync has completed: the note set and balances below come from the ledger
@@ -401,6 +404,8 @@ export class PrivateEngine {
 		});
 		this.actors = actors;
 		this.account = await vetkeyShieldedAccountFor(this.wasm, actors);
+		this.log = createLogMirror({ account: this.account, store: this.store });
+		actors.log = this.log;
 		const entry = await lookupPrincipal(actors.principal.toText());
 		this.snapshot.registered =
 			entry !== null &&
@@ -437,22 +442,27 @@ export class PrivateEngine {
 
 	/// Spent nullifiers, built locally from the public log (no per-note queries, which would tell the
 	/// node providers which notes this account owns). The log is append-only: only the tail is read each time.
+	/// The spent set of the whole log, from the device's copy and what the ledger added since.
 	private async spentSet(): Promise<Set<string>> {
-		const { actors } = this.open_;
-		const total = Number((await actors.ledger.status()).log_length);
-		if (total > this.spentCursor) {
-			const tail = await readNotes(actors, { from: this.spentCursor, to: total });
-			for (const rec of tail) {
-				for (const nf of rec.nullifiers) {
-					this.spent.add(nf);
-					if (!this.spentAt.has(nf)) {
-						this.spentAt.set(nf, rec.position); // output 1 comes first
-					}
-				}
-			}
-			this.spentCursor = total;
+		const log = this.mirror;
+		await log.sync();
+		return log.spent;
+	}
+
+	private get mirror(): LogMirror {
+		if (this.log === null) {
+			throw new Error('The private balance is not open yet.');
 		}
-		return this.spent;
+		return this.log;
+	}
+
+	/// The encrypted cache's storage: the one given, else IndexedDB when there is one, else none.
+	private get store(): CacheStore | null {
+		return this.init.store !== undefined
+			? this.init.store
+			: globalThis.indexedDB === undefined
+				? null
+				: indexedDbStore();
 	}
 
 	moveOutFee(amount: bigint): bigint {
@@ -460,16 +470,24 @@ export class PrivateEngine {
 	}
 
 	/// Notes, public balance, claimable payments to this account, and this account's own unclaimed sends.
-	async sync({
+	/// Syncs run one after another: one asked for while another runs starts when it ends, from where
+	/// it left the scans, so two together never both scan the whole log (an app's load and an action's
+	/// confirmation on a new device). Each still reads the ledger as it is when that sync starts.
+	sync({ onScan }: { onScan?: (done: number, total: number) => void } = {}): Promise<Snapshot> {
+		const next = this.syncing.catch(() => undefined).then(() => this.syncOnce({ onScan }));
+		this.syncing = next;
+		return next;
+	}
+
+	private syncing: Promise<unknown> = Promise.resolve();
+
+	private async syncOnce({
 		onScan
-	}: { onScan?: (done: number, total: number) => void } = {}): Promise<Snapshot> {
+	}: {
+		onScan?: (done: number, total: number) => void;
+	}): Promise<Snapshot> {
 		const { actors, account, wasm } = this.open_;
-		const store =
-			this.init.store !== undefined
-				? this.init.store
-				: globalThis.indexedDB === undefined
-					? null
-					: indexedDbStore();
+		const { store } = this;
 		const [scan, publicE8s] = await Promise.all([
 			syncWallet(actors, wasm, account, { store }),
 			tokenBalance(actors, actors.principal)
@@ -501,30 +519,41 @@ export class PrivateEngine {
 			throw e;
 		});
 		const scanner = await this.scanPoolReady;
-		const fresh = await scanClaims(wasm, account.vetKey, {
-			from: this.claimsCursor,
+		// The claim scan resumes where the last one stopped: this session's place, else the device's
+		// sealed record of an earlier session (claims.ts syncClaims), else the first envelope. Earlier
+		// finds stay known; their spent flags are refreshed against the current spent set.
+		const claims = await syncClaims({
+			account,
+			store,
+			known: this.claimsKnown ? { cursor: this.claimsCursor, claims: this.claimsFound } : null,
 			spent,
-			scanner,
-			onProgress: onScan ?? null
+			nullifierOf: (c) => wasm.note_nullifier_hex(c.nk, c.note.rho),
+			scan: (from) =>
+				scanClaims(wasm, account.vetKey, {
+					from,
+					spent,
+					scanner,
+					onProgress: onScan ?? null,
+					log: this.mirror
+				})
 		});
-		this.claimsCursor = fresh.cursor;
-		// earlier finds stay known; their spent flags are refreshed against the current spent set
-		const byNote = new Map<string, FoundClaim>();
-		for (const c of [...this.claimsFound, ...fresh.claims]) {
-			byNote.set(c.note.cm, { ...c, spent: spent.has(wasm.note_nullifier_hex(c.nk, c.note.rho)) });
+		this.claimsKnown = true;
+		this.claimsCursor = claims.cursor;
+		// merged, not replaced: a payment findPayment added while this scan ran stays known
+		const byNote = new Map(claims.claims.map((c) => [c.note.cm, c]));
+		for (const c of this.claimsFound) {
+			if (!byNote.has(c.note.cm)) {
+				byNote.set(c.note.cm, {
+					...c,
+					spent: spent.has(wasm.note_nullifier_hex(c.nk, c.note.rho))
+				});
+			}
 		}
 		this.claimsFound = [...byNote.values()];
 		const groups = groupPayments(this.claimsFound);
-		const incoming: IncomingPayment[] = groups
-			.filter((p) => p.complete && p.total > this.fees.sendE8s)
-			.map((p) => ({
-				id: p.otkNk,
-				amountE8s: p.total - this.fees.sendE8s, // what lands after the claim's fee
-				reference: p.reference ?? '',
-				receivedAt: Math.min(...p.notes.map((n) => Number(n.time) / 1e6))
-			}));
+		const incoming = this.incomingOf(groups);
 		const received = await this.receivedList(groups);
-		const pending = await pendingFromMemos(wasm, this.notes, spent, account.nk);
+		const pending = await pendingFromMemos(wasm, this.notes, spent, account.nk, this.mirror);
 		const pendingSent: PendingSent[] = pending
 			.filter((p) => p.complete)
 			.map((p) => ({ id: p.otkNk, to: p.to, amountE8s: p.total - this.fees.sendE8s }));
@@ -540,6 +569,75 @@ export class PrivateEngine {
 		this.synced = true;
 		await this.report(received);
 		return this.snapshot;
+	}
+
+	/// Claimable payments to this account, ready to claim: every part found and unspent, worth more
+	/// than the claim's fee. The amount is what lands after that fee.
+	private incomingOf(groups: PaymentGroup[]): IncomingPayment[] {
+		return groups
+			.filter((p) => p.complete && p.total > this.fees.sendE8s)
+			.map((p) => ({
+				id: p.otkNk,
+				amountE8s: p.total - this.fees.sendE8s,
+				reference: p.reference ?? '',
+				receivedAt: Math.min(...p.notes.map((n) => Number(n.time) / 1e6))
+			}));
+	}
+
+	/// Find a claimable payment to this account by its reference, without the claim scan: only the
+	/// envelopes the reference names are opened (claims.ts claimsByReference, which reads their
+	/// 100-envelope page, and the note log from the payment's page on). A payment found is added to
+	/// snapshot.incoming and can be claimed at once; the scan finds it again later as the same payment.
+	async findPayment({ reference }: { reference: string }): Promise<FindPaymentResult> {
+		const parsed = parsePaymentReference(reference);
+		if (parsed === null) {
+			return { error: 'reference-invalid' };
+		}
+		if (parsed.kind === 'direct') {
+			// a direct payment is already in the recipient's private balance: nothing to claim
+			return { error: 'reference-direct' };
+		}
+		const { account, wasm } = this.open_;
+		const log = this.mirror;
+		const found = await claimsByReference(wasm, account.vetKey, reference, { log });
+		if ('error' in found) {
+			return { error: found.error };
+		}
+		// found.claims carry spent flags from a range that holds every spend of their notes; earlier
+		// finds keep a spent flag once set (a note is never unspent) and gain any the set now shows
+		const byNote = new Map<string, FoundClaim>();
+		for (const c of this.claimsFound) {
+			byNote.set(c.note.cm, {
+				...c,
+				spent: c.spent || log.spent.has(wasm.note_nullifier_hex(c.nk, c.note.rho))
+			});
+		}
+		for (const c of found.claims) {
+			byNote.set(c.note.cm, c);
+		}
+		this.claimsFound = [...byNote.values()];
+		const cms = new Set(found.claims.map((c) => c.note.cm));
+		const group = groupPayments(this.claimsFound).find((g) =>
+			g.notes.some((n) => cms.has(n.note.cm))
+		);
+		if (group === undefined) {
+			return { error: 'reference-not-found' };
+		}
+		if (group.notes.every((n) => n.spent)) {
+			return { error: 'payment-settled' };
+		}
+		if (!group.complete) {
+			return { error: 'payment-incomplete' };
+		}
+		const [payment] = this.incomingOf([group]);
+		if (payment === undefined) {
+			return { error: 'payment-below-fee' };
+		}
+		this.snapshot = {
+			...this.snapshot,
+			incoming: [...this.snapshot.incoming.filter((p) => p.id !== payment.id), payment]
+		};
+		return { payment };
 	}
 
 	// ─── payments received (a shop's inbox) ─────────────────────────────────────────────────────
@@ -565,7 +663,7 @@ export class PrivateEngine {
 				if (g.notes.every((n) => n.spent)) {
 					let known = this.settled.get(g.reference);
 					if (known === undefined) {
-						const at = sweepPosition(g.notes, this.spentAt);
+						const at = sweepPosition(g.notes, this.mirror.spentAt);
 						const own = at === null ? null : await ownNoteRcm(actors, wasm, account, at);
 						known =
 							own !== null && at !== null
@@ -654,7 +752,7 @@ export class PrivateEngine {
 			const group = groupPayments(this.claimsFound).find((g) => g.reference === text);
 			if (group === undefined) {
 				const sent = await payerClaimableParts(actors, wasm, account, ref.indices);
-				const at = sweepPosition(sent.parts, this.spentAt);
+				const at = sweepPosition(sent.parts, this.mirror.spentAt);
 				if (at === null) {
 					throw new Error(
 						'This payment has not been claimed yet, so there is nothing to show: until it is claimed you can still take it back.'
@@ -1093,7 +1191,7 @@ export class PrivateEngine {
 	}): Promise<void> {
 		const { account, wasm } = this.open_;
 		const spent = await this.spentSet();
-		const pending = (await pendingFromMemos(wasm, this.notes, spent, account.nk)).find(
+		const pending = (await pendingFromMemos(wasm, this.notes, spent, account.nk, this.mirror)).find(
 			(g) => g.otkNk === paymentId
 		);
 		if (pending === undefined || !pending.complete) {
