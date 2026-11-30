@@ -1,0 +1,6 @@
+node_modules
+dist
+claim-scan-wasm/target
+.planted
+test/pocketic/.control
+*.tsbuildinfo

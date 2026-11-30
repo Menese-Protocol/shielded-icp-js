@@ -1,0 +1,19 @@
+{
+	"name": "shielded-icp-acceptance",
+	"private": true,
+	"type": "module",
+	"description": "The PocketIC acceptance harness: its own driver (@dfinity/pic) and the released SDK control with their original dependencies, kept apart from the package under test.",
+	"dependencies": {
+		"@dfinity/agent": "3.4.3",
+		"@dfinity/auth-client": "3.4.3",
+		"@dfinity/candid": "3.4.3",
+		"@dfinity/cbor": "0.2.4",
+		"@dfinity/identity": "3.4.3",
+		"@dfinity/pic": "0.25.0",
+		"@dfinity/principal": "3.4.3",
+		"@dfinity/vetkeys": "0.4.0",
+		"@icp-sdk/core": "6.1.1",
+		"@noble/hashes": "1.8.0",
+		"tweetnacl": "1.0.3"
+	}
+}

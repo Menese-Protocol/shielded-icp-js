@@ -1,0 +1,7 @@
+dist
+node_modules
+src/wasm
+src/declarations
+claim-scan-wasm/target
+test/fixtures
+*.wasm

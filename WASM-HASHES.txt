@@ -1,0 +1,2 @@
+cbf5088fb928a2265c1bc1cf450ef1fab0cbce867dd15ba537ad5d6e43790e2d  src/wasm/prover/pool_prover_wasm_bg.wasm
+83d00feeca0ac3a3d8a5cf24c989de2ce1aae85582d83897d86ce12f44d86b98  src/wasm/claim-scan/claim_scan_wasm_bg.wasm
