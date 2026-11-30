@@ -81,7 +81,12 @@ import {
 	type ReceivedRecord
 } from './wallet.js';
 import initProver, * as proverMain from './wasm/prover/pool_prover_wasm.js';
-import type { ClaimScanWorker, ProverRequest, ProverWorker } from './worker-protocol.js';
+import type {
+	ClaimScanWorker,
+	ProverRequest,
+	ProverResponse,
+	ProverWorker
+} from './worker-protocol.js';
 
 /// The network the engine talks to. `mainnet()` (mainnet.ts) gives the live one.
 export interface ZkNetwork {
@@ -330,7 +335,7 @@ export class PrivateEngine {
 		const worker = this.init.workers.prover();
 		this.worker = worker;
 		const started = new Promise<void>((resolve, reject) => {
-			worker.onmessage = (event) => {
+			worker.onmessage = (event: { data: ProverResponse }) => {
 				const m = event.data;
 				if (m.type === 'ready') {
 					resolve();
@@ -360,7 +365,7 @@ export class PrivateEngine {
 				}
 			};
 			// a worker that dies fails open() if it has not started, and every proof waiting on it after
-			worker.onerror = (e) => {
+			worker.onerror = (e: { error?: unknown; message: string }) => {
 				const failure = e.error instanceof Error ? e.error : new Error(e.message);
 				reject(failure);
 				this.failPending(new Error(`The prover stopped: ${failure.message}`));
@@ -372,7 +377,7 @@ export class PrivateEngine {
 			new Promise<string>((resolve, reject) => {
 				const id = this.nextId++;
 				this.pending.set(id, { resolve, reject });
-				worker.postMessage({ ...request, id } as ProverRequest);
+				worker.postMessage({ ...request, id });
 			});
 		this.wasm = {
 			...proverMain,

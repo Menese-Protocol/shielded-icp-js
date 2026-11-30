@@ -38,8 +38,15 @@ export type ClaimScanResponse =
 	| { type: 'result'; id: number; found: number[] }
 	| { type: 'error'; id: number; error: string };
 
-export type ProverWorker = WorkerLike<ProverRequest, ProverResponse>;
-export type ClaimScanWorker = WorkerLike<ClaimScanRequest, ClaimScanResponse>;
+export type ProverWorkerLike = WorkerLike<ProverRequest, ProverResponse>;
+export type ClaimScanWorkerLike = WorkerLike<ClaimScanRequest, ClaimScanResponse>;
+
+/// What the engine accepts for each worker: a browser Worker as it is (e.g. Vite's `new ProverWorker()`)
+/// or anything of the minimal shape (node.ts wraps a worker thread). The engine only sets `onmessage` and
+/// `onerror`, reads `data`, `error` and `message` from what they receive, and calls `postMessage` and
+/// `terminate`, which both satisfy.
+export type ProverWorker = Worker | ProverWorkerLike;
+export type ClaimScanWorker = Worker | ClaimScanWorkerLike;
 
 export const errorMessage = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);

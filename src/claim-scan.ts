@@ -14,7 +14,7 @@
 // the device.
 import type { VetKey } from '@dfinity/vetkeys';
 import type { EnvelopeScanner } from './claims.js';
-import type { ClaimScanRequest, ClaimScanResponse, WorkerLike } from './worker-protocol.js';
+import type { ClaimScanResponse, ClaimScanWorker } from './worker-protocol.js';
 
 export const ENVELOPE_LEN = 216;
 // Envelopes per message: about four messages per worker (so the cores stay balanced), between 8 and
@@ -39,7 +39,7 @@ export const createScanPool = async ({
 }: {
 	vetKey: VetKey | Uint8Array;
 	wasm: WebAssembly.Module | BufferSource;
-	makeWorker: () => WorkerLike<ClaimScanRequest, ClaimScanResponse>;
+	makeWorker: () => ClaimScanWorker;
 	workers?: number | null;
 }): Promise<ScanPool> => {
 	const count = Math.max(
@@ -52,14 +52,14 @@ export const createScanPool = async ({
 		{ resolve: (found: number[]) => void; reject: (e: Error) => void }
 	>();
 	let nextId = 0;
-	const pool: WorkerLike<ClaimScanRequest, ClaimScanResponse>[] = [];
+	const pool: ClaimScanWorker[] = [];
 	await Promise.all(
 		Array.from(
 			{ length: count },
 			() =>
 				new Promise<void>((resolve, reject) => {
 					const worker = makeWorker();
-					worker.onmessage = (event) => {
+					worker.onmessage = (event: { data: ClaimScanResponse }) => {
 						const m = event.data;
 						if (m.type === 'ready') {
 							pool.push(worker);
@@ -80,19 +80,20 @@ export const createScanPool = async ({
 							job.resolve(m.found);
 						}
 					};
-					worker.onerror = (e) => reject(e.error instanceof Error ? e.error : new Error(e.message));
+					worker.onerror = (e: { error?: unknown; message: string }) =>
+						reject(e.error instanceof Error ? e.error : new Error(e.message));
 					worker.postMessage({ type: 'init', wasm, vetKey: key });
 				})
 		)
 	);
 
 	const idle = [...pool];
-	const waiting: ((w: WorkerLike<ClaimScanRequest, ClaimScanResponse>) => void)[] = [];
-	const acquire = (): Promise<WorkerLike<ClaimScanRequest, ClaimScanResponse>> => {
+	const waiting: ((w: ClaimScanWorker) => void)[] = [];
+	const acquire = (): Promise<ClaimScanWorker> => {
 		const w = idle.pop();
 		return w === undefined ? new Promise((r) => waiting.push(r)) : Promise.resolve(w);
 	};
-	const release = (w: WorkerLike<ClaimScanRequest, ClaimScanResponse>): void => {
+	const release = (w: ClaimScanWorker): void => {
 		const next = waiting.shift();
 		if (next === undefined) {
 			idle.push(w);
