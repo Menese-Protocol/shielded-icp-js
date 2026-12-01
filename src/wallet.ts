@@ -34,6 +34,7 @@ import type { LogMirror, TreeStart } from './log-mirror.js';
 import type { PoolActor } from './pool-interface.js';
 import { sendWithWork } from './proof-work.js';
 import type { ProverModule } from './prover-module.js';
+import { boxKeys } from './x25519.js';
 
 export const TOKEN_FEE = 10_000n; // 0.0001 of the token, charged by the token ledger per approve/transfer
 export const SHIELD_OVERHEAD = TOKEN_FEE * 2n; // one approve + one transfer_from
@@ -336,32 +337,60 @@ export const openEnvelope = (encSk: Uint8Array, envelope: Uint8Array): NotePlain
 		return null;
 	}
 	try {
-		const ephPk = envelope.slice(0, 32);
-		const shared = nacl.box.before(ephPk, encSk);
-		// tagged layout (only if long enough to hold tag + a minimal box)
-		if (envelope.length >= 32 + VIEW_TAG_LEN + 24 + 16) {
-			const tag = envelope.slice(32, 32 + VIEW_TAG_LEN);
-			if (bytesEqual(tag, viewTag(shared))) {
-				const nonce = envelope.slice(32 + VIEW_TAG_LEN, 32 + VIEW_TAG_LEN + 24);
-				const boxed = envelope.slice(32 + VIEW_TAG_LEN + 24);
-				const opened = nacl.box.open.after(boxed, nonce, shared);
-				if (opened) {
-					return decodeNote(opened);
-				}
-				// tag matched but box failed (corrupt/forged): fall through to the legacy interpretation
-			}
-		}
-		// legacy layout
-		const nonce = envelope.slice(32, 56);
-		const boxed = envelope.slice(56);
-		const opened = nacl.box.open.after(boxed, nonce, shared);
-		if (!opened) {
-			return null;
-		}
-		return decodeNote(opened);
+		return openWith(nacl.box.before(envelope.slice(0, 32), encSk), envelope);
 	} catch {
 		return null;
 	}
+};
+
+/// openEnvelope for many envelopes at once, the same result for each. The X25519 of each is done by
+/// the platform's Web Crypto where it has it (x25519.ts): native, and off the page's thread, in batches.
+export const openEnvelopes = async (
+	encSk: Uint8Array,
+	envelopes: Uint8Array[]
+): Promise<(NotePlain | null)[]> => {
+	const long = envelopes.map((e) => e.length >= 32 + 24 + 16);
+	const keys = await boxKeys(
+		envelopes.filter((_, i) => long[i]).map((e) => e.slice(0, 32)),
+		encSk
+	);
+	let k = 0;
+	return envelopes.map((e, i) => {
+		if (!long[i]) {
+			return null;
+		}
+		const shared = keys[k++];
+		try {
+			return openWith(shared, e);
+		} catch {
+			return null;
+		}
+	});
+};
+
+// An envelope opened with its box key (nacl.box.before of its ephemeral key and the account's key).
+const openWith = (shared: Uint8Array, envelope: Uint8Array): NotePlain | null => {
+	// tagged layout (only if long enough to hold tag + a minimal box)
+	if (envelope.length >= 32 + VIEW_TAG_LEN + 24 + 16) {
+		const tag = envelope.slice(32, 32 + VIEW_TAG_LEN);
+		if (bytesEqual(tag, viewTag(shared))) {
+			const nonce = envelope.slice(32 + VIEW_TAG_LEN, 32 + VIEW_TAG_LEN + 24);
+			const boxed = envelope.slice(32 + VIEW_TAG_LEN + 24);
+			const opened = nacl.box.open.after(boxed, nonce, shared);
+			if (opened) {
+				return decodeNote(opened);
+			}
+			// tag matched but box failed (corrupt/forged): fall through to the legacy interpretation
+		}
+	}
+	// legacy layout
+	const nonce = envelope.slice(32, 56);
+	const boxed = envelope.slice(56);
+	const opened = nacl.box.open.after(boxed, nonce, shared);
+	if (!opened) {
+		return null;
+	}
+	return decodeNote(opened);
 };
 
 // ---- transparent side ----
@@ -619,7 +648,7 @@ export interface ScanResult {
 // `cachedNotes`. Ownership is proven by recomputing the commitment; spent-ness is decided
 // LOCALLY (no nullifier queries). Returns owned-unspent notes plus the new cursor (= tip).
 export const scanNotes = async (
-	actors: { ledger: PoolActor },
+	actors: { ledger: PoolActor; log?: LogMirror },
 	wasm: NoteProver,
 	account: NotePk,
 	{
@@ -628,12 +657,15 @@ export const scanNotes = async (
 		cachedNotes = []
 	}: { birthday?: number; cursor?: number; cachedNotes?: OwnedNote[] } = {}
 ): Promise<ScanResult> => {
-	const total = Number((await actors.ledger.status()).log_length);
 	const from = Math.max(birthday, cursor);
-	const tail = await readNotes(actors, { from, to: total });
+	const { total, tail } = await tailFrom(actors, { birthday, from });
+	const opened = await openEnvelopes(
+		account.encSk,
+		tail.map((rec) => hexToBytes(rec.ciphertext))
+	);
 	const candidates: Candidate[] = [];
-	for (const rec of tail) {
-		const note = openEnvelope(account.encSk, hexToBytes(rec.ciphertext));
+	for (const [i, rec] of tail.entries()) {
+		const note = opened[i];
 		if (note !== null) {
 			// The envelope opened with this account's key; the commitment proves the note is really
 			// addressed to its shielded pk (and that the decrypted amount is the committed amount).
@@ -667,6 +699,32 @@ export const scanNotes = async (
 		opened: candidates.length,
 		cursor: total
 	};
+};
+
+// The records [from, tip) the note search reads. With the device's copy of the log (log-mirror.ts),
+// which is brought to hold the birthday on in any case (for the spent set and proofs), its records are
+// read from the copy instead of reading the same pages a second time: the pages read are the ones the
+// copy reads for the birthday. A record the copy cannot give (its page on the device did not read back)
+// sends the search to the ledger for the whole range, as without a copy.
+const tailFrom = async (
+	actors: { ledger: PoolActor; log?: LogMirror },
+	{ birthday, from }: { birthday: number; from: number }
+): Promise<{ total: number; tail: LogRecord[] }> => {
+	if (actors.log !== undefined) {
+		await actors.log.cover(birthday);
+		const total = actors.log.cursor;
+		const tail: LogRecord[] = [];
+		for (let position = from; position < total; position++) {
+			const rec = await actors.log.blockAt(position);
+			if (rec === undefined || rec.position !== position) {
+				return { total, tail: await readNotes(actors, { from, to: total }) };
+			}
+			tail.push(rec);
+		}
+		return { total, tail };
+	}
+	const total = Number((await actors.ledger.status()).log_length);
+	return { total, tail: await readNotes(actors, { from, to: total }) };
 };
 
 // ---- incoming direct payments ----
@@ -933,6 +991,39 @@ export interface LoadedCache {
 	received: ReceivedRecord[];
 }
 
+/// The notes this device saved at its last sync, read with no network call: authenticated and for this
+/// pool and host, but not checked against the chain. Only for showing the last balance seen while the
+/// sync runs; nothing is spent or proven from it. Null when nothing usable is saved.
+export const peekCache = async (
+	account: Partial<CacheAccount>,
+	store: CacheStore | null
+): Promise<{ notes: OwnedNote[]; cursor: number } | null> => {
+	if (!cacheable(account) || store === null) {
+		return null;
+	}
+	const stored = await store.get(CACHE_KEY);
+	if (!(stored instanceof Uint8Array) || stored.length < 24 + 16) {
+		return null;
+	}
+	const opened = nacl.secretbox.open(stored.slice(24), stored.slice(0, 24), account.cacheKey);
+	if (!opened) {
+		return null;
+	}
+	try {
+		const record = JSON.parse(new TextDecoder().decode(opened)) as CacheRecord;
+		if (
+			record.canisterId !== CANISTERS.zk_ledger ||
+			record.host !== HOST ||
+			!Array.isArray(record.notes)
+		) {
+			return null;
+		}
+		return { notes: record.notes.map(deserializeNote), cursor: record.cursor };
+	} catch {
+		return null;
+	}
+};
+
 // Returns { notes, cursor, birthday } on a fresh, authenticated, chain-consistent cache; null
 // (⇒ caller rescans from birthday) on any absence / auth failure / staleness.
 export const loadCache = async (
@@ -1189,6 +1280,9 @@ export interface SyncOptions {
 	creationBirthday?: number | null;
 	birthdayRecovery?: boolean;
 	fullRescan?: boolean;
+	/// File the birthday in the directory without waiting for it (a failed filing only costs a later
+	/// device a longer search), so the balance is not held back by an update call.
+	publishInBackground?: boolean;
 }
 export interface SyncResult {
 	notes: OwnedNote[];
@@ -1210,7 +1304,7 @@ export interface SyncResult {
 // directory has no record yet. `fullRescan: true` is the recovery remedy: it ignores cache and
 // hint, rescans from genesis, and republishes the healed floor.
 export const syncWallet = async (
-	actors: { ledger: PoolActor; directory?: DirectoryActor },
+	actors: { ledger: PoolActor; directory?: DirectoryActor; log?: LogMirror },
 	wasm: NoteProver,
 	account: NotePk & Partial<BirthdayAccount>,
 	{
@@ -1218,9 +1312,16 @@ export const syncWallet = async (
 		birthday = 0,
 		creationBirthday = null,
 		birthdayRecovery = BIRTHDAY_RECOVERY_ENABLED,
-		fullRescan = false
+		fullRescan = false,
+		publishInBackground = false
 	}: SyncOptions = {}
 ): Promise<SyncResult> => {
+	const publish = async (b: number): Promise<void> => {
+		const filed = publishBirthday(actors, account, b);
+		if (!publishInBackground) {
+			await filed;
+		}
+	};
 	const cached = fullRescan || store === null ? null : await loadCache(actors, account, store);
 	const canBirthday =
 		birthdayRecovery && birthdayCapable(account) && actors.directory !== undefined;
@@ -1257,7 +1358,7 @@ export const syncWallet = async (
 			const bStar =
 				scan.notes.length > 0 ? Math.min(...scan.notes.map((n) => n.position)) : scan.cursor;
 			if (recovered === null || bStar !== recovered) {
-				await publishBirthday(actors, account, bStar);
+				await publish(bStar);
 			}
 		} else if (
 			creation !== null &&
@@ -1265,7 +1366,7 @@ export const syncWallet = async (
 			recovery.status === 'absent' &&
 			from === creation
 		) {
-			await publishBirthday(actors, account, creation);
+			await publish(creation);
 		}
 	}
 

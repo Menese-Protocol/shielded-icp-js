@@ -1,6 +1,6 @@
 // Planted faults: each is one exact edit to a copy of src/ (with test/ beside it), and each must be caught by
 // the named unit test (that test fails, the run fails). The unedited copy runs first as the control and must
-// pass in full. The first four are the privacy SDK's, at the same sites; the others guard the claim scan's record, one-at-a-time syncs and the reference lookup's log range, the device's copy of the log, and its start at a pool's tree checkpoint.
+// pass in full. The first four are the privacy SDK's, at the same sites; the others guard the claim scan's record, one-at-a-time syncs and the reference lookup's log range, the device's copy of the log, its start at a pool's tree checkpoint, and the 0.5.0 speed work (Web Crypto X25519, the note search from the copy, the payment search's pages, the background birthday filing, the last balance seen).
 //
 //   node test/planted-faults.mjs
 import { spawnSync } from 'node:child_process';
@@ -181,6 +181,97 @@ const FAULTS = [
 		to: '\t\t\tawait log.cover(position);',
 		caughtBy: [
 			"log mirror from a tree checkpoint > a payment's block below the copy's start lowers the copy to the first page, never to the block's page"
+		]
+	},
+	{
+		id: 'hsalsa-wrong-input',
+		what: 'the box key from the X25519 output with the wrong HSalsa20 input',
+		file: 'x25519.ts',
+		from: '\t\tZERO16,\n\t\tx25519Output,',
+		to: '\t\tx25519Output.subarray(0, 16),\n\t\tx25519Output,',
+		caughtBy: [
+			"box keys by Web Crypto equal tweetnacl's > for random keys, and for every low-order and non-canonical public key",
+			'openEnvelopes is openEnvelope, envelope by envelope > own notes (tagged and untagged), others, corrupt, short and low-order envelopes'
+		]
+	},
+	{
+		id: 'note-search-ignores-copy',
+		what: "the note search reads the log itself even with the device's copy",
+		file: 'wallet.ts',
+		from: '\tif (actors.log !== undefined) {\n\t\tawait actors.log.cover(birthday);',
+		to: '\tif (actors.log === null) {\n\t\tawait actors.log.cover(birthday);',
+		caughtBy: [
+			"the note search reads the device's copy of the log > finds the same notes and reads each block once, not twice (birthday 0)",
+			"the note search reads the device's copy of the log > a cached cursor still searches only the tail, from the copy"
+		]
+	},
+	{
+		id: 'note-search-trusts-missing-record',
+		what: 'a record the copy cannot give skipped instead of sending the search to the ledger',
+		file: 'wallet.ts',
+		from: '\t\t\tif (rec === undefined || rec.position !== position) {\n\t\t\t\treturn { total, tail: await readNotes(actors, { from, to: total }) };\n\t\t\t}\n\t\t\ttail.push(rec);',
+		to: '\t\t\tif (rec !== undefined) {\n\t\t\t\ttail.push(rec);\n\t\t\t}',
+		caughtBy: [
+			"the note search reads the device's copy of the log > a record the copy cannot give sends the search to the ledger, with the same result"
+		]
+	},
+	{
+		id: 'claim-pages-at-the-cursor',
+		what: 'the claim search reads its first page from where the device got to, not at a fixed place',
+		file: 'claims.ts',
+		from: '\t\tfor (let s = Math.floor(from / pageSize) * pageSize; s < total; s += pageSize) {',
+		to: '\t\tfor (let s = from; s < total; s += pageSize) {',
+		caughtBy: [
+			'the payment search > from where this device got to, reads at fixed places from that page on and returns only what is new'
+		]
+	},
+	{
+		id: 'claim-pages-one-at-a-time',
+		what: 'the claim search reads one page at a time',
+		file: 'claims.ts',
+		from: '\t\tArray.from({ length: Math.min(CLAIM_READS_AT_ONCE, starts.length) }, async () => {',
+		to: '\t\tArray.from({ length: Math.min(1, starts.length) }, async () => {',
+		caughtBy: [
+			'the payment search > finds every envelope addressed to the key, newest first, reading its pages several at once',
+			'the payment search > never reads more than 8 pages at once'
+		]
+	},
+	{
+		id: 'claim-search-reads-when-nothing-new',
+		what: 'the claim search reads a page when nothing is new',
+		file: 'claims.ts',
+		from: '\tif (from < total) {\n\t\tfor (let s',
+		to: '\tif (from <= total) {\n\t\tfor (let s',
+		caughtBy: ['the payment search > nothing new: no page is read']
+	},
+	{
+		id: 'birthday-filing-awaited',
+		what: 'the birthday filing awaited even when asked to run in the background',
+		file: 'wallet.ts',
+		from: '\t\tif (!publishInBackground) {\n\t\t\tawait filed;\n\t\t}',
+		to: '\t\tawait filed;',
+		caughtBy: [
+			'the last balance seen, and filing the birthday > the sync returns its notes while the birthday is still being filed, and files it'
+		]
+	},
+	{
+		id: 'last-seen-unauthenticated-host',
+		what: 'the last balance seen read from a record for another pool',
+		file: 'wallet.ts',
+		from: '\t\t\trecord.canisterId !== CANISTERS.zk_ledger ||\n\t\t\trecord.host !== HOST ||\n\t\t\t!Array.isArray(record.notes)\n\t\t) {\n\t\t\treturn null;\n\t\t}\n\t\treturn { notes: record.notes.map(deserializeNote), cursor: record.cursor };',
+		to: '\t\t\t!Array.isArray(record.notes)\n\t\t) {\n\t\t\treturn null;\n\t\t}\n\t\treturn { notes: record.notes.map(deserializeNote), cursor: record.cursor };',
+		caughtBy: [
+			'the last balance seen, and filing the birthday > a record for another pool or host is not shown'
+		]
+	},
+	{
+		id: 'claim-search-held-back',
+		what: 'the payment search held back until after the note read has begun and landed',
+		file: 'engine.ts',
+		from: '\t\tconst claimSearch = (async () => {\n',
+		to: '\t\tconst claimSearch = (async () => {\n\t\t\tawait new Promise((r) => setTimeout(r, 25));\n',
+		caughtBy: [
+			'PrivateEngine sync: the payment search runs while the notes are read > searches the claim log before the note read lands; only the rebuild waits for it'
 		]
 	}
 ];

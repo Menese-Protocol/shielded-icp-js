@@ -533,35 +533,95 @@ export const scanClaims = async (
 		scanner?: EnvelopeScanner | null;
 	} = {}
 ): Promise<{ claims: FoundClaim[]; cursor: number }> => {
+	const found = await findClaims(vetKey, { from, pageSize, onProgress, scanner });
+	return {
+		claims: await rebuildClaims(wasm, found.opened, { spent, log }),
+		cursor: found.cursor
+	};
+};
+
+/// Envelopes that opened with this account's vetKey, with the record each was read from.
+export interface OpenedClaim {
+	p: ClaimPayload;
+	r: ClaimRecord;
+}
+
+// Claim pages read at once.
+export const CLAIM_READS_AT_ONCE = 8;
+
+/// The search half of scanClaims: the envelopes [from, total) that open with this vetKey, newest
+/// first, and the cursor it reached (total). It reads no note log, so it can run while the notes are
+/// read. Pages of `pageSize` are read at fixed places (multiples of `pageSize`, from the page holding
+/// `from`), so a read names no position of this account's; CLAIM_READS_AT_ONCE pages are read at
+/// once, each searched as it arrives.
+export const findClaims = async (
+	vetKey: VetKey,
+	{
+		from = 0,
+		pageSize = 500,
+		onProgress = null,
+		scanner = null
+	}: {
+		from?: number;
+		pageSize?: number;
+		onProgress?: ((done: number, total: number) => void) | null;
+		scanner?: EnvelopeScanner | null;
+	} = {}
+): Promise<{ opened: OpenedClaim[]; cursor: number }> => {
+	if (!Number.isSafeInteger(pageSize) || pageSize <= 0) {
+		throw new Error('a claim page size is a positive integer');
+	}
 	const anon = await anonymousLedger();
 	const total = Number((await anon.claim_status()).total);
-	const opened: { p: ClaimPayload; r: ClaimRecord }[] = [];
+	const starts: number[] = [];
+	// nothing new: no page to read
+	if (from < total) {
+		for (let s = Math.floor(from / pageSize) * pageSize; s < total; s += pageSize) {
+			starts.push(s);
+		}
+	}
+	const perPage = new Array<OpenedClaim[]>(starts.length);
 	let done = 0;
-	for (let end = total; end > from; end -= pageSize) {
-		const start = Math.max(from, end - pageSize);
-		const page = await anon.claim_envelopes(BigInt(start), BigInt(end - start));
-		const records = [...page.records].reverse();
+	const one = async (i: number): Promise<void> => {
+		const s = starts[i];
+		const page = await anon.claim_envelopes(BigInt(s), BigInt(Math.min(pageSize, total - s)));
+		const records = page.records.filter((r) => Number(r.index) >= from).reverse();
 		const tryAt =
 			scanner === null
-				? records.map((_, i) => i)
+				? records.map((_, j) => j)
 				: await scanner.scan(records.map((r) => blob(r.envelope)));
-		for (const i of tryAt) {
-			const r = records[i];
+		const opened: OpenedClaim[] = [];
+		for (const j of tryAt) {
+			const r = records[j];
 			const p = openClaim(vetKey, blob(r.envelope));
 			if (p !== null) {
 				opened.push({ p, r });
 			}
 		}
-		done += page.records.length;
+		perPage[i] = opened;
+		done += records.length;
 		if (onProgress !== null) {
 			onProgress(done, total - from);
 		}
-	}
-	return {
-		claims: await rebuild(() => blockSource({ log }), wasm, opened, spent),
-		cursor: total
 	};
+	let next = 0;
+	await Promise.all(
+		Array.from({ length: Math.min(CLAIM_READS_AT_ONCE, starts.length) }, async () => {
+			while (next < starts.length) {
+				await one(next++);
+			}
+		})
+	);
+	return { opened: perPage.reverse().flat(), cursor: total };
 };
+
+/// The rebuild half of scanClaims: envelopes found as spendable notes, each checked against the
+/// public log (from the device's copy where it holds the block).
+export const rebuildClaims = (
+	wasm: Wasm,
+	opened: OpenedClaim[],
+	{ spent = new Set<string>(), log = null }: { spent?: Set<string>; log?: LogMirror | null } = {}
+): Promise<FoundClaim[]> => rebuild(() => blockSource({ log }), wasm, opened, spent);
 
 /// Where a reference lookup starts reading the note log: the start of the log page that holds the
 /// earliest note of EVERY envelope on the envelope pages read (not only the ones that opened), so

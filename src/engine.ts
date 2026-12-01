@@ -15,13 +15,15 @@ import { encPkHex, vetkeyShieldedAccountFor, type ShieldedAccount } from './acco
 import { createScanPool, type ScanPool } from './claim-scan.js';
 import {
 	claimsByReference,
+	findClaims,
 	formatNoteReference,
 	formatReference,
 	groupPayments,
+	loadClaimsCache,
 	parsePaymentReference,
 	pendingFromMemos,
+	rebuildClaims,
 	recipientPrincipal,
-	scanClaims,
 	sendClaimable,
 	sweepOneTime,
 	syncClaims,
@@ -71,6 +73,7 @@ import {
 	lookupPrincipal,
 	orderIdBytes,
 	orderIdFrom,
+	peekCache,
 	privateTransfer,
 	registerInDirectory,
 	shield,
@@ -485,6 +488,18 @@ export class PrivateEngine {
 		return this.fees.ledgerE8s + (amount * BigInt(this.fees.moveOutBps) + 9_999n) / 10_000n;
 	}
 
+	/// The private balance this device saw at its last sync, read with no network call, or null when
+	/// none is saved (an account that keeps no cache, a new device, another pool). Only for showing
+	/// while the first sync runs: nothing is planned or spent from it, and `snapshot` stays as it is
+	/// until a sync lands.
+	async lastSeen(): Promise<bigint | null> {
+		if (this.account === null) {
+			return null;
+		}
+		const saved = await peekCache(this.account, this.store).catch(() => null);
+		return saved === null ? null : saved.notes.reduce((t, n) => t + n.v, 0n);
+	}
+
 	/// Notes, public balance, claimable payments to this account, and this account's own unclaimed sends.
 	/// Syncs run one after another: one asked for while another runs starts when it ends, from where
 	/// it left the scans, so two together never both scan the whole log (an app's load and an action's
@@ -504,57 +519,53 @@ export class PrivateEngine {
 	}): Promise<Snapshot> {
 		const { actors, account, wasm } = this.open_;
 		const { store } = this;
+		// The payment search reads the claim log and tries the vetKey on it while the notes are read;
+		// only its last step (checking what it found against the note log) waits for the notes. It
+		// starts where the last one stopped: this session's place, else the device's sealed record of
+		// an earlier session (claims.ts loadClaimsCache), else the first envelope.
+		const claimSearch = (async () => {
+			const start = (this.claimsKnown
+				? { cursor: this.claimsCursor, claims: this.claimsFound }
+				: await loadClaimsCache({ account, store }).catch(() => null)) ?? {
+				cursor: 0,
+				claims: []
+			};
+			const found = await findClaims(account.vetKey, {
+				from: start.cursor,
+				scanner: await this.scanner(account),
+				onProgress: onScan ?? null
+			});
+			return { start, found };
+		})();
+		// awaited below; a failed note read must not leave it unhandled
+		claimSearch.catch(() => undefined);
 		const [scan, publicE8s] = await Promise.all([
-			syncWallet(actors, wasm, account, { store }),
+			// The note search reads its records from the device's copy of the log, brought to hold the
+			// account's birthday on (where the note search reads from: every note the account owns is at
+			// or after it, and so is every spend of one). Filing the birthday does not hold it back.
+			syncWallet({ ...actors, log: this.mirror }, wasm, account, {
+				store,
+				publishInBackground: true
+			}),
 			tokenBalance(actors, actors.principal)
 		]);
 		this.notes = scan.notes;
 		this.receivedNotes = scan.received;
-		// The copy of the log starts at the account's birthday, where the note scan reads from: every
-		// note the account owns is at or after it, and so is every spend of one.
 		await this.mirror.cover(scan.birthday);
 		const spent = await this.spentSet();
-		// made once, even when two syncs start together
-		this.scanPoolReady ??= (async (): Promise<ScanPool> => {
-			const scanWasm = await compileWasm(this.init.wasm?.claimScan ?? DEFAULT_SCAN_WASM());
-			const nav = globalThis.navigator as (Navigator & { deviceMemory?: number }) | undefined;
-			const memory = nav?.deviceMemory;
-			// a device that reports 0 cores (or none) is treated as 4, as before
-			const reported = nav?.hardwareConcurrency;
-			const cores = reported === undefined || reported === 0 ? 4 : reported;
-			// leave a core for the page; low-memory phones get two workers
-			const workers =
-				this.init.scanWorkers ??
-				(memory !== undefined && memory < 3 ? 2 : Math.max(1, Math.min(cores - 1, 6)));
-			this.scanPool = await createScanPool({
-				vetKey: account.vetKey,
-				wasm: scanWasm,
-				makeWorker: this.init.workers.claimScan,
-				workers
-			});
-			return this.scanPool;
-		})().catch((e: unknown) => {
-			this.scanPoolReady = null; // a failed start is tried again by the next sync
-			throw e;
-		});
-		const scanner = await this.scanPoolReady;
-		// The claim scan resumes where the last one stopped: this session's place, else the device's
-		// sealed record of an earlier session (claims.ts syncClaims), else the first envelope. Earlier
-		// finds stay known; their spent flags are refreshed against the current spent set.
+		const { start, found } = await claimSearch;
+		// Earlier finds stay known, their spent flags refreshed against the current spent set, and the
+		// place reached is kept on the device (claims.ts syncClaims).
 		const claims = await syncClaims({
 			account,
 			store,
-			known: this.claimsKnown ? { cursor: this.claimsCursor, claims: this.claimsFound } : null,
+			known: start,
 			spent,
 			nullifierOf: (c) => wasm.note_nullifier_hex(c.nk, c.note.rho),
-			scan: (from) =>
-				scanClaims(wasm, account.vetKey, {
-					from,
-					spent,
-					scanner,
-					onProgress: onScan ?? null,
-					log: this.mirror
-				})
+			scan: async () => ({
+				claims: await rebuildClaims(wasm, found.opened, { spent, log: this.mirror }),
+				cursor: found.cursor
+			})
 		});
 		// A payment below the copy's start (sent before the account's birthday) needs every block from
 		// it on, for its spent flag and its proof. The copy is lowered to the first page, not to the
@@ -593,6 +604,34 @@ export class PrivateEngine {
 		this.synced = true;
 		await this.report(received);
 		return this.snapshot;
+	}
+
+	/// The claim scan's workers, made once, even when two syncs start together; a failed start is tried
+	/// again by the next sync.
+	private scanner(account: ShieldedAccount): Promise<ScanPool> {
+		this.scanPoolReady ??= (async (): Promise<ScanPool> => {
+			const scanWasm = await compileWasm(this.init.wasm?.claimScan ?? DEFAULT_SCAN_WASM());
+			const nav = globalThis.navigator as (Navigator & { deviceMemory?: number }) | undefined;
+			const memory = nav?.deviceMemory;
+			// a device that reports 0 cores (or none) is treated as 4, as before
+			const reported = nav?.hardwareConcurrency;
+			const cores = reported === undefined || reported === 0 ? 4 : reported;
+			// leave a core for the page; low-memory phones get two workers
+			const workers =
+				this.init.scanWorkers ??
+				(memory !== undefined && memory < 3 ? 2 : Math.max(1, Math.min(cores - 1, 6)));
+			this.scanPool = await createScanPool({
+				vetKey: account.vetKey,
+				wasm: scanWasm,
+				makeWorker: this.init.workers.claimScan,
+				workers
+			});
+			return this.scanPool;
+		})().catch((e: unknown) => {
+			this.scanPoolReady = null; // a failed start is tried again by the next sync
+			throw e;
+		});
+		return this.scanPoolReady;
 	}
 
 	/// Claimable payments to this account, ready to claim: every part found and unspent, worth more

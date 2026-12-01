@@ -69,6 +69,7 @@ const engine = new PrivateEngine({
 });
 
 await engine.open(); // derive this account's keys (vetKeys)
+const lastSeen = await engine.lastSeen(); // this device's last balance, no network call (or null)
 const snapshot = await engine.sync(); // private balance, incoming claimable payments, pending sends
 
 await engine.makePrivate({ amountE8s: 100_000_000n, onProgress });
@@ -92,6 +93,11 @@ depends on resolving a path inside `node_modules` at run time. The workers are E
 `onProgress` receives `{ step, fraction }` with `step` one of `keys`, `prepare`, `approve`, `prove`,
 `submit`, `confirm`: the one-time key download, any note preparation, the ICP allowance, the proof, the
 submission and the final sync.
+
+`lastSeen()` gives the private balance this device saw at its last sync, read from the sealed note
+cache with no network call, or `null` when none is kept (a new device, an account without a
+vetKey-derived cache key). It is for showing, marked as updating, while the first `sync()` runs:
+nothing is planned or spent from it, and `snapshot` does not change until a sync lands.
 
 `isPrivateEnabled({ network, principal })` answers with one anonymous query whether an account has a
 private balance, without loading the engine.
@@ -119,6 +125,15 @@ against the chain before use; one that does not match is discarded and read agai
 The log is read whole rather than by position on purpose: asking for one note would tell whoever
 answers which note the account cares about. The copy keeps that property and removes the cost of
 reading it again. Syncs run one at a time; one asked for during another starts when it ends.
+
+Within a sync, the claim search reads the envelope log, at most 8 pages at once and at fixed page
+places (never starting at where the device got to), while the note log is read; only its last step,
+checking what it found against the note log, waits for the notes. The note search takes its records
+from the copy of the log instead of reading the same pages a second time, and opens each note's
+envelope with the platform's own X25519 (Web Crypto) where it has it, with tweetnacl's result for any
+key Web Crypto refuses and on platforms without it. Filing the account's birthday in the directory
+runs beside the sync and does not hold the balance back; a filing that fails only costs a later device
+a longer first read.
 
 ### What a new device reads
 
